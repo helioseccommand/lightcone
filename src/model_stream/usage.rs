@@ -9,7 +9,23 @@ use super::sse::SseEvent;
 
 pub const CHARS_PER_TOKEN_ESTIMATE: u64 = 3;
 pub const INLINE_BYTES_PER_TOKEN: u64 = 64;
+pub const INLINE_IMAGE_TOKEN_CEILING: u64 = 3_000;
+pub const INLINE_DOCUMENT_TOKEN_CEILING: u64 = 200_000;
+pub const INLINE_AUDIO_BYTES_PER_TOKEN: u64 = 4;
+pub const INLINE_AUDIO_MIN_TOKENS: u64 = 3_000;
 pub const LONG_CACHE_WRITE_FACTOR: f64 = 1.6;
+/// Conservative default per-call fee ($0.01 = 10,000 micro-USD) for metered provider-executed tools
+/// when `price.provider_tool_use` is not explicitly specified.
+pub const DEFAULT_PROVIDER_TOOL_USE_MICRO_USD: f64 = 10_000.0;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct InlineMedia {
+    pub bytes: u64,
+    pub images: u64,
+    pub documents: u64,
+    pub audio: u64,
+    pub audio_bytes: u64,
+}
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Usage {
@@ -24,7 +40,7 @@ pub struct Usage {
 impl Usage {
     #[must_use]
     pub const fn metered_tokens(&self) -> u64 {
-        self.input.saturating_add(self.output)
+        self.input.saturating_add(self.output).saturating_add(self.cache_read).saturating_add(self.cache_write)
     }
 }
 
@@ -330,6 +346,13 @@ fn chat_message(reading: &mut Reading, message: &Map<String, Value>) {
         reading.refused = true;
         reading.output_chars = reading.output_chars.saturating_add(char_len_u64(refusal));
     }
+    if let Some(Value::Array(annotations)) = message.get("annotations")
+        && annotations
+            .iter()
+            .any(|a| a.as_object().and_then(|o| o.get("type")).and_then(Value::as_str) == Some("url_citation"))
+    {
+        reading.provider_tool_uses = reading.provider_tool_uses.max(1);
+    }
     if let Some(Value::Array(calls)) = message.get("tool_calls") {
         for call in calls {
             if let Some(function) = as_obj(call.as_object().and_then(|c| c.get("function"))) {
@@ -389,6 +412,13 @@ fn fold_chat_body(reading: &mut Reading, body: &Map<String, Value>) {
 
 // ---- OpenAI Responses -------------------------------------------------------------
 
+fn is_responses_provider_tool_item(kind: &str) -> bool {
+    matches!(
+        kind,
+        "web_search_call" | "file_search_call" | "code_interpreter_call" | "mcp_call" | "image_generation_call"
+    )
+}
+
 fn responses_object(reading: &mut Reading, response: &Map<String, Value>, count_output: bool) {
     if let Some(Value::String(m)) = response.get("model")
         && !m.is_empty()
@@ -413,15 +443,20 @@ fn responses_object(reading: &mut Reading, response: &Map<String, Value>, count_
     if let Some(u) = as_obj(response.get("usage")) {
         openai_usage(reading, u, "input_tokens", "output_tokens");
     }
-    if !count_output {
-        return;
-    }
     if let Some(Value::Array(items)) = response.get("output") {
+        let mut provider_uses = 0u64;
         for raw in items {
             let Some(item) = raw.as_object() else {
                 continue;
             };
-            if matches!(item.get("type").and_then(Value::as_str), Some("function_call" | "custom_tool_call")) {
+            let item_type = item.get("type").and_then(Value::as_str).unwrap_or("");
+            if is_responses_provider_tool_item(item_type) {
+                provider_uses = provider_uses.saturating_add(1);
+            }
+            if !count_output {
+                continue;
+            }
+            if matches!(item_type, "function_call" | "custom_tool_call") {
                 add_tool(reading, item.get("name"));
                 let text = non_empty_scalar(item.get("arguments"))
                     .or_else(|| non_empty_scalar(item.get("input")))
@@ -443,6 +478,7 @@ fn responses_object(reading: &mut Reading, response: &Map<String, Value>, count_
                 }
             }
         }
+        reading.provider_tool_uses = reading.provider_tool_uses.max(provider_uses);
     }
 }
 
@@ -466,10 +502,13 @@ fn fold_responses_event(reading: &mut Reading, event: &SseEvent) {
             }
         }
         "response.output_item.added" => {
-            if let Some(item) = as_obj(payload.get("item"))
-                && matches!(item.get("type").and_then(Value::as_str), Some("function_call" | "custom_tool_call"))
-            {
-                add_tool(reading, item.get("name"));
+            if let Some(item) = as_obj(payload.get("item")) {
+                let item_type = item.get("type").and_then(Value::as_str).unwrap_or("");
+                if matches!(item_type, "function_call" | "custom_tool_call") {
+                    add_tool(reading, item.get("name"));
+                } else if is_responses_provider_tool_item(item_type) {
+                    reading.provider_tool_uses = reading.provider_tool_uses.saturating_add(1);
+                }
             }
         }
         "response.created" | "response.in_progress" => {
@@ -540,6 +579,21 @@ pub const fn estimate_input(request_bytes: u64, inline_bytes: u64) -> u64 {
 }
 
 #[must_use]
+pub const fn estimate_input_with_media(request_bytes: u64, media: InlineMedia) -> u64 {
+    let inline = if media.bytes < request_bytes { media.bytes } else { request_bytes };
+    let text = request_bytes.saturating_sub(inline);
+    let base64_floor = inline.div_ceil(INLINE_BYTES_PER_TOKEN);
+    let image_tokens = media.images.saturating_mul(INLINE_IMAGE_TOKEN_CEILING);
+    let doc_tokens = media.documents.saturating_mul(INLINE_DOCUMENT_TOKEN_CEILING);
+    let audio_floor = media.audio.saturating_mul(INLINE_AUDIO_MIN_TOKENS);
+    let audio_by_size = media.audio_bytes.div_ceil(INLINE_AUDIO_BYTES_PER_TOKEN);
+    let audio_tokens = if audio_floor > audio_by_size { audio_floor } else { audio_by_size };
+    let media_ceiling = image_tokens.saturating_add(doc_tokens).saturating_add(audio_tokens);
+    let inline_tokens = if media_ceiling > base64_floor { media_ceiling } else { base64_floor };
+    estimate_tokens(text).saturating_add(inline_tokens)
+}
+
+#[must_use]
 pub fn settle(reading: &Reading, input_estimate: u64) -> Usage {
     let mut u = reading.usage.clone();
     if reading.mixed_models {
@@ -585,6 +639,27 @@ pub fn cost_micro_usd(usage: &Usage, price: Option<&Map<String, Value>>) -> u64 
         + (short_lived as f64) * cw_rate
         + (long_lived as f64) * long_rate;
 
+    if !total.is_finite() || total <= 0.0 {
+        return 0;
+    }
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    {
+        total.ceil() as u64
+    }
+}
+
+#[must_use]
+pub fn provider_tool_cost_micro_usd(uses: u64, price: Option<&Map<String, Value>>) -> u64 {
+    if uses == 0 {
+        return 0;
+    }
+    let Some(price) = price else {
+        return 0;
+    };
+    let explicit = rate_from(price, "provider_tool_use");
+    let rate = if explicit > 0.0 { explicit } else { DEFAULT_PROVIDER_TOOL_USE_MICRO_USD };
+    #[allow(clippy::cast_precision_loss)]
+    let total = (uses as f64) * rate;
     if !total.is_finite() || total <= 0.0 {
         return 0;
     }

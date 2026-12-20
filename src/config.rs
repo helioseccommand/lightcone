@@ -19,8 +19,11 @@ pub const LATCH_GUARDRAIL: &str = "blocked:guardrail";
 pub const LEDGER_TTL_SECS: u64 = 48 * 3600;
 pub const EVIDENCE_TTL_SECS: u64 = 7200;
 
-pub const HARD_MAX_BODY_BYTES: usize = 64 * 1024 * 1024;
+pub const HARD_MAX_BODY_BYTES: usize = 32 * 1024 * 1024;
 pub const MAX_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
+pub const DEFAULT_MAX_INFLIGHT_BODY_BYTES: usize = 128 * 1024 * 1024;
+pub const DEFAULT_AGENT_HEAD_DEADLINE: Duration = Duration::from_secs(5);
+pub const DEFAULT_ADMIN_HEAD_DEADLINE: Duration = Duration::from_secs(2);
 pub const MIN_OUTPUT_TOKENS: u64 = 256;
 pub const HOLD_SLACK_SECONDS: f64 = 60.0;
 pub const MAX_UPSTREAMS: usize = 64;
@@ -136,6 +139,9 @@ pub struct Config {
     pub platform_timeout: Duration,
     pub grant_ttl: Duration,
     pub max_inflight: usize,
+    pub agent_head_deadline: Duration,
+    pub admin_head_deadline: Duration,
+    pub max_inflight_body_bytes: usize,
     pub keepalive_seconds: f64,
     pub stream_idle_seconds: f64,
     pub request_timeout_seconds: f64,
@@ -159,6 +165,9 @@ impl Default for Config {
             platform_timeout: Duration::from_secs(10),
             grant_ttl: Duration::from_secs(15),
             max_inflight: 64,
+            agent_head_deadline: DEFAULT_AGENT_HEAD_DEADLINE,
+            admin_head_deadline: DEFAULT_ADMIN_HEAD_DEADLINE,
+            max_inflight_body_bytes: DEFAULT_MAX_INFLIGHT_BODY_BYTES,
             keepalive_seconds: 15.0,
             stream_idle_seconds: 300.0,
             request_timeout_seconds: 600.0,
@@ -193,6 +202,15 @@ impl Config {
         let platform_timeout = Duration::from_secs_f64(env_pos_f64("MODEL_PLATFORM_TIMEOUT", 10.0));
         let grant_ttl = Duration::from_secs_f64(env_pos_f64("MODEL_GRANT_TTL", 15.0));
         let max_inflight = env_usize("MODEL_MAX_INFLIGHT", 64);
+        let agent_head_deadline = Duration::from_secs_f64(env_pos_f64(
+            "MODEL_HEAD_DEADLINE_SECONDS",
+            DEFAULT_AGENT_HEAD_DEADLINE.as_secs_f64(),
+        ));
+        let admin_head_deadline = Duration::from_secs_f64(env_pos_f64(
+            "MODEL_ADMIN_HEAD_DEADLINE_SECONDS",
+            DEFAULT_ADMIN_HEAD_DEADLINE.as_secs_f64(),
+        ));
+        let max_inflight_body_bytes = env_usize("MODEL_MAX_INFLIGHT_BODY_BYTES", DEFAULT_MAX_INFLIGHT_BODY_BYTES);
         let keepalive_seconds = env_pos_f64("MODEL_KEEPALIVE_SECONDS", 15.0);
         let stream_idle_seconds = env_pos_f64("MODEL_STREAM_IDLE_SECONDS", 300.0);
         let request_timeout_seconds = env_pos_f64("MODEL_REQUEST_TIMEOUT_SECONDS", 600.0);
@@ -209,6 +227,9 @@ impl Config {
             platform_timeout,
             grant_ttl,
             max_inflight,
+            agent_head_deadline,
+            admin_head_deadline,
+            max_inflight_body_bytes,
             keepalive_seconds,
             stream_idle_seconds,
             request_timeout_seconds,

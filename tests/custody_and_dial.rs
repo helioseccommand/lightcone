@@ -1,10 +1,16 @@
 //! Custody wire-compatibility tests (including real Python `cryptography.fernet.Fernet` vectors),
 //! `mesosphere` dial policy parity, and TLS config tests.
 
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::io::{BufRead, BufReader, Write};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::Duration;
 
 use lightcone::custody::{FernetKey, StaticCustody, base64url_decode, base64url_encode, validate_custody_key};
-use lightcone::dial::{connect_order, dial_policy, internal_grant, upstream_auth_headers};
+use lightcone::dial::{
+    DialError, connect_order, dial_pinned_with_resolver, dial_policy, internal_grant, upstream_auth_headers,
+};
 use lightcone::model_stream::routes;
 use lightcone::model_stream::{Dialect, Operation};
 use lightcone::tls::{TlsConfigCache, TlsVerifyMode};
@@ -162,4 +168,89 @@ fn tls_verify_mode_and_cache_work() {
     assert!(cache.resolve_with(TlsVerifyMode::Strict, None).is_ok());
     assert!(cache.resolve_with(TlsVerifyMode::Strict, Some("/nonexistent/ca-bundle.pem")).is_ok());
     assert!(cache.resolve_with(TlsVerifyMode::Off, None).is_ok());
+}
+
+#[test]
+fn f14_proxy_mode_enforces_dns_pinning_private_ip_block_and_refuses_internal() {
+    let tls_cfg = TlsConfigCache::new().resolve_with(TlsVerifyMode::Off, None);
+    assert!(tls_cfg.is_ok());
+    let Ok(tls_cfg) = tls_cfg else { return };
+
+    // Local mock HTTP CONNECT proxy that records the exact CONNECT target authority.
+    let Ok(listener) = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0))) else {
+        return;
+    };
+    let Ok(proxy_addr) = listener.local_addr() else {
+        return;
+    };
+    let seen_connect = Arc::new(Mutex::new(Vec::<String>::new()));
+    let seen_clone = Arc::clone(&seen_connect);
+    let _proxy_thread = thread::spawn(move || {
+        for stream in listener.incoming().take(1).flatten() {
+            let mut reader = BufReader::new(stream.try_clone().unwrap_or(stream));
+            let mut line = String::new();
+            let _ = reader.read_line(&mut line);
+            if let Ok(mut guard) = seen_clone.lock() {
+                guard.push(line.trim().to_owned());
+            }
+            loop {
+                let mut hdr = String::new();
+                let n = reader.read_line(&mut hdr).unwrap_or(0);
+                if n == 0 || hdr == "\r\n" || hdr == "\n" {
+                    break;
+                }
+            }
+            let _ = reader.get_mut().write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n");
+            let _ = reader.get_mut().flush();
+        }
+    });
+    let proxy_url = format!("http://127.0.0.1:{}", proxy_addr.port());
+
+    // 1. Hostname resolving to a private/metadata IP is denied BEFORE touching the proxy!
+    let public_pol = dial_policy("http://api.example.test:80/v1", false, &[]);
+    assert!(public_pol.is_ok());
+    let Ok(public_pol) = public_pol else { return };
+
+    let ssrf = dial_pinned_with_resolver(
+        &public_pol,
+        "http://api.example.test:80/v1/chat/completions",
+        Duration::from_secs(2),
+        Some(&proxy_url),
+        &tls_cfg,
+        |_, _| vec!["169.254.169.254".to_owned()],
+    );
+    assert!(matches!(ssrf, Err(DialError::EgressDenied(_))), "expected EgressDenied on private IP via proxy");
+    assert_eq!(seen_connect.lock().map_or(99, |v| v.len()), 0, "proxy must not be contacted when DNS fails policy");
+
+    // 2. Internal CIDR-pinned policy refuses to use an upstream proxy at all!
+    let grants = parse_internal_allow("ollama.lab:11434@10.20.0.0/16");
+    let internal_pol = dial_policy("http://ollama.lab:11434/v1", true, &grants);
+    assert!(internal_pol.is_ok());
+    let Ok(internal_pol) = internal_pol else { return };
+    let internal_via_proxy = dial_pinned_with_resolver(
+        &internal_pol,
+        "http://ollama.lab:11434/v1/chat/completions",
+        Duration::from_secs(2),
+        Some(&proxy_url),
+        &tls_cfg,
+        |_, _| vec!["10.20.1.5".to_owned()],
+    );
+    assert!(matches!(internal_via_proxy, Err(DialError::Proxy(_))));
+
+    // 3. Hostname resolving to a vetted public IP sends CONNECT to the pinned IP literal (NOT the hostname)!
+    let ok = dial_pinned_with_resolver(
+        &public_pol,
+        "http://api.example.test:80/v1/chat/completions",
+        Duration::from_secs(2),
+        Some(&proxy_url),
+        &tls_cfg,
+        |_, _| vec!["93.184.216.34".to_owned()],
+    );
+    assert!(ok.is_ok(), "expected pinned CONNECT via proxy to succeed: {ok:?}");
+    if let Ok((_, use_full_uri)) = ok {
+        assert!(!use_full_uri);
+    }
+    if let Ok(lines) = seen_connect.lock() {
+        assert_eq!(lines.first().map(String::as_str), Some("CONNECT 93.184.216.34:80 HTTP/1.1"));
+    }
 }

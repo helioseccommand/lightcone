@@ -5,7 +5,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::{self, Write as _};
 use std::io::Write;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -26,14 +26,15 @@ use crate::dial::{
     upstream_auth_headers,
 };
 use crate::http::{
-    ChunkEvent, ClientReadError, ClientResponseStream, DisconnectMonitor, HttpBodyError, HttpHead, NeverDisconnect,
-    ParsedUrl, is_sendable_header_value, is_valid_header_name, is_valid_request_header_value, read_http_body,
-    write_client_request, write_http_response, write_stream_chunk, write_stream_end, write_stream_head,
+    BodyBudgetLease, ChunkEvent, ClientReadError, ClientResponseStream, DisconnectMonitor, HttpBodyError, HttpHead,
+    NeverDisconnect, ParsedUrl, is_sendable_header_value, is_valid_header_name, is_valid_request_header_value,
+    read_http_body_budgeted, write_client_request, write_http_response, write_stream_chunk, write_stream_end,
+    write_stream_head,
 };
 use crate::model_stream::errors::{
     CODE_BLOCKED, CODE_BUDGET, CODE_DENIED, CODE_PROVIDER_AUTH, CODE_UNAVAILABLE, ErrorKind, render, stream_event,
 };
-use crate::model_stream::policy::{self, Decision};
+use crate::model_stream::policy::{self, CacheWriteTier, Decision, MAX_DROPPED_KEY_CHARS};
 use crate::model_stream::reframe;
 use crate::model_stream::routes::{self, BLOCKED, FLAGGED, Route, Verdict};
 use crate::model_stream::sse::{self, SseFramer};
@@ -53,6 +54,10 @@ const PASS_HEADERS: [&str; 7] = [
 ];
 const PASS_PREFIXES: [&str; 2] = ["anthropic-ratelimit-", "x-ratelimit-"];
 const BUFFERED_DISCONNECT_SLICE: Duration = Duration::from_millis(50);
+const MAX_JSON_DEPTH: usize = 128;
+const MAX_JSON_VALUES: usize = 200_000;
+const MAX_EVENT_DROPPED_JSON_BYTES: usize = 4096;
+const MAX_EVENT_TOOLS_JSON_BYTES: usize = 8192;
 
 #[derive(Debug, Clone)]
 pub struct Deny {
@@ -383,13 +388,14 @@ impl UpstreamTransport for PinnedUpstreamTransport {
         let policy = dial_policy(&req.route.base, internal, &grants).map_err(UpstreamOpenError::InvalidRoute)?;
         let tls_cfg = self.tls.resolve().map_err(UpstreamOpenError::Unreachable)?;
 
+        let proxy = if internal { None } else { self.upstream_proxy.as_deref() };
         let pool_key = PoolKey {
             scheme: parsed.scheme.clone(),
             host: parsed.host.clone(),
             port: parsed.port,
             allowed_cidrs: policy.allowed_cidrs.clone(),
             is_internal: internal,
-            proxy_url: self.upstream_proxy.clone(),
+            proxy_url: proxy.map(ToOwned::to_owned),
         };
 
         // Try reusing a policy-identical pooled keep-alive socket first (only retry on immediate stale EOF/write error).
@@ -430,15 +436,12 @@ impl UpstreamTransport for PinnedUpstreamTransport {
             }
         }
 
-        let (mut stream, use_full_uri) =
-            dial_pinned(&policy, &req.route.url, req.connect_timeout, self.upstream_proxy.as_deref(), &tls_cfg)
-                .map_err(|e| match e {
-                    DialError::EgressDenied(d) => UpstreamOpenError::EgressDenied(d.reason),
-                    DialError::InvalidUrl(m) => UpstreamOpenError::InvalidRoute(m),
-                    DialError::Connect(m) | DialError::Tls(m) | DialError::Proxy(m) => {
-                        UpstreamOpenError::Unreachable(m)
-                    }
-                })?;
+        let (mut stream, use_full_uri) = dial_pinned(&policy, &req.route.url, req.connect_timeout, proxy, &tls_cfg)
+            .map_err(|e| match e {
+                DialError::EgressDenied(d) => UpstreamOpenError::EgressDenied(d.reason),
+                DialError::InvalidUrl(m) => UpstreamOpenError::InvalidRoute(m),
+                DialError::Connect(m) | DialError::Tls(m) | DialError::Proxy(m) => UpstreamOpenError::Unreachable(m),
+            })?;
 
         let target_uri = if use_full_uri { req.route.url.as_str() } else { parsed.path_and_query.as_str() };
         write_client_request(&mut stream, "POST", target_uri, &parsed.host_header(), &req.headers, &req.payload, true)
@@ -523,7 +526,7 @@ struct CallState {
     decision: Decision,
     entry: Map<String, Value>,
     limits: Map<String, Value>,
-    payload: Vec<u8>,
+    request_bytes: usize,
     input_estimate: u64,
     ceiling: Option<u64>,
     reserved_usd: u64,
@@ -565,7 +568,7 @@ impl CallState {
             decision,
             entry,
             limits,
-            payload: Vec::new(),
+            request_bytes: 0,
             input_estimate: 0,
             ceiling: None,
             reserved_usd: 0,
@@ -623,6 +626,7 @@ pub struct Gateway {
     grants: Mutex<HashMap<String, Arc<CachedGrant>>>,
     refusals: Mutex<HashMap<String, CachedRefusal>>,
     inflight: Arc<Mutex<HashMap<String, usize>>>,
+    inflight_body_bytes: Arc<AtomicUsize>,
     unwritten: Mutex<HashMap<String, UnwrittenStop>>,
     repeat_rows: Mutex<HashMap<String, Instant>>,
     forwarded: AtomicU64,
@@ -654,6 +658,7 @@ impl Gateway {
             grants: Mutex::new(HashMap::new()),
             refusals: Mutex::new(HashMap::new()),
             inflight: Arc::new(Mutex::new(HashMap::new())),
+            inflight_body_bytes: Arc::new(AtomicUsize::new(0)),
             unwritten: Mutex::new(HashMap::new()),
             repeat_rows: Mutex::new(HashMap::new()),
             forwarded: AtomicU64::new(0),
@@ -921,12 +926,25 @@ impl Gateway {
         };
 
         let max_body = positive_cap(&limits, "max_body_bytes").unwrap_or(HARD_MAX_BODY_BYTES).min(HARD_MAX_BODY_BYTES);
-        let raw_body = match read_http_body(body_reader, head, max_body) {
+        let mut body_lease =
+            BodyBudgetLease::new(Arc::clone(&self.inflight_body_bytes), self.config.max_inflight_body_bytes);
+        let raw_body = match read_http_body_budgeted(body_reader, head, max_body, Some(&mut body_lease)) {
             Ok(bytes) => bytes,
             Err(HttpBodyError::TooLarge(lim)) => {
                 return ServeOutcome::Denied(
                     Deny::new(ErrorKind::TooLarge, format!("the request body exceeds {lim} bytes"), "body_size")
                         .boxed(),
+                );
+            }
+            Err(HttpBodyError::BudgetExceeded) => {
+                return ServeOutcome::Denied(
+                    Deny::new(
+                        ErrorKind::RateLimited,
+                        "the model gateway is at memory capacity for concurrent request bodies",
+                        "body_memory",
+                    )
+                    .with_retry_after(1)
+                    .boxed(),
                 );
             }
             Err(HttpBodyError::UnsupportedEncoding) => {
@@ -946,10 +964,13 @@ impl Gateway {
             }
         };
 
+        let raw_body_len = u64::try_from(raw_body.len()).unwrap_or(u64::MAX);
         let parsed_body = match parse_json_strict(&raw_body) {
             Ok(v) => v,
             Err(deny) => return ServeOutcome::Denied(deny),
         };
+        drop(raw_body);
+
         let empty_models = Map::new();
         let models = grant.data.get("models").and_then(Value::as_object).unwrap_or(&empty_models);
         let provider_tools: Vec<String> = grant
@@ -961,9 +982,9 @@ impl Gateway {
             .map(|arr| arr.iter().filter_map(|v| v.as_str().map(ToOwned::to_owned)).collect())
             .unwrap_or_default();
 
-        let decision = match policy::evaluate(
+        let decision = match policy::evaluate_owned(
             dialect,
-            &parsed_body,
+            parsed_body,
             models,
             &provider_tools,
             &head.headers,
@@ -976,10 +997,9 @@ impl Gateway {
         let entry = models.get(&decision.model).and_then(Value::as_object).cloned().unwrap_or_default();
         let mut call =
             CallState::new(request_id.to_owned(), run_id.to_owned(), dialect, operation, decision, entry, limits);
-        call.input_estimate =
-            usage::estimate_input(u64::try_from(raw_body.len()).unwrap_or(u64::MAX), call.decision.inline_bytes);
+        call.input_estimate = usage::estimate_input_with_media(raw_body_len, call.decision.inline_media);
 
-        let outcome = self.execute_call(&mut call, &grant, provider, writer, disconnect);
+        let outcome = self.execute_call(&mut call, &grant, provider, writer, disconnect, body_lease);
 
         // Set call.outcome BEFORE finish() so post-reserve denials record the exact refused:<reason> outcome.
         let final_outcome = match outcome {
@@ -1008,6 +1028,7 @@ impl Gateway {
         provider: &Map<String, Value>,
         writer: &mut W,
         disconnect: &dyn DisconnectMonitor,
+        body_lease: BodyBudgetLease,
     ) -> ServeOutcome {
         // Build route BEFORE reserving budget: a broken route never holds budget.
         let route = match self.route_for(grant, call.dialect, call.operation, &call.run_id) {
@@ -1023,14 +1044,13 @@ impl Gateway {
             return ServeOutcome::Denied(deny);
         }
 
-        call.payload = match serde_json::to_vec(&Value::Object(call.decision.body.clone())) {
-            Ok(bytes) => bytes,
-            Err(_) => {
-                return ServeOutcome::Denied(
-                    Deny::new(ErrorKind::InvalidRequest, "the request holds a value that is not JSON", "json").boxed(),
-                );
-            }
+        let Ok(payload) = serde_json::to_vec(&call.decision.body) else {
+            return ServeOutcome::Denied(
+                Deny::new(ErrorKind::InvalidRequest, "the request holds a value that is not JSON", "json").boxed(),
+            );
         };
+        call.request_bytes = payload.len();
+        call.decision.body.clear();
 
         let headers = match self.build_upstream_headers(call, grant, provider) {
             Ok(h) => h,
@@ -1057,12 +1077,15 @@ impl Gateway {
             route,
             is_internal,
             headers,
-            payload: call.payload.clone(),
+            payload,
             connect_timeout: Duration::from_secs_f64(self.config.connect_timeout_seconds),
             first_byte_timeout: Duration::from_secs_f64(call.first_byte),
         };
 
-        let mut response = match self.upstream.open(&upstream_req, disconnect) {
+        let open_res = self.upstream.open(&upstream_req, disconnect);
+        drop(upstream_req);
+        drop(body_lease);
+        let mut response = match open_res {
             Ok(resp) => resp,
             Err(UpstreamOpenError::Abandoned) => {
                 call.sent = true;
@@ -1150,7 +1173,7 @@ impl Gateway {
         let is_stream = call.decision.stream && resp_status == 200 && content_type_lower.contains("text/event-stream");
 
         if is_stream {
-            self.relay_stream(call, response.as_mut(), &resp_headers, grant.deadline, writer);
+            self.relay_stream(call, response.as_mut(), &resp_headers, grant.deadline, writer, disconnect);
             response.close();
             return ServeOutcome::Done;
         }
@@ -1168,6 +1191,7 @@ impl Gateway {
         resp_headers: &BTreeMap<String, String>,
         deadline_epoch: f64,
         writer: &mut W,
+        disconnect: &dyn DisconnectMonitor,
     ) {
         let mut out_headers = filter_client_headers(resp_headers, &call.request_id);
         out_headers.entry("content-type".to_owned()).or_insert_with(|| "text/event-stream".to_owned());
@@ -1175,20 +1199,28 @@ impl Gateway {
         out_headers.insert("x-accel-buffering".to_owned(), "no".to_owned());
 
         if write_stream_head(writer, 200, &out_headers).is_err() {
+            call.abandoned = true;
             call.set_outcome("client_closed");
             return;
         }
 
         let mut framer = SseFramer::default();
-        let poll_secs = self.config.keepalive_seconds.min(self.config.hold_renew_seconds).max(0.01);
-        let poll_timeout = Duration::from_secs_f64(poll_secs);
+        let keepalive_interval = Duration::from_secs_f64(self.config.keepalive_seconds.max(0.01));
         let idle_limit = Duration::from_secs_f64(call.idle.max(0.01));
         let renew_interval = Duration::from_secs_f64(self.config.hold_renew_seconds.max(0.01));
+        let poll_timeout =
+            keepalive_interval.min(renew_interval).min(Duration::from_millis(250)).max(Duration::from_millis(10));
 
         let mut last_data = Instant::now();
+        let mut last_keepalive = last_data;
         let mut next_renew = last_data.checked_add(renew_interval).unwrap_or(last_data);
 
         loop {
+            if disconnect.is_disconnected() {
+                call.abandoned = true;
+                call.set_outcome("client_closed");
+                return;
+            }
             let chunk_res = response.next_chunk(poll_timeout);
             let now = Instant::now();
             if now >= next_renew && (call.reserved_usd > 0 || call.reserved_tokens > 0) {
@@ -1199,6 +1231,11 @@ impl Gateway {
 
             match chunk_res {
                 Ok(ChunkEvent::TimedOut) => {
+                    if disconnect.is_disconnected() {
+                        call.abandoned = true;
+                        call.set_outcome("client_closed");
+                        return;
+                    }
                     if now.saturating_duration_since(last_data) > idle_limit {
                         call.set_outcome("timeout");
                         let ev =
@@ -1217,9 +1254,11 @@ impl Gateway {
                         let _ = write_stream_chunk(writer, &ev);
                         break;
                     }
-                    if !framer.has_pending() {
+                    if !framer.has_pending() && now.saturating_duration_since(last_keepalive) >= keepalive_interval {
+                        last_keepalive = now;
                         let ka = sse::comment("keep-alive");
                         if write_stream_chunk(writer, &ka).is_err() {
+                            call.abandoned = true;
                             call.set_outcome("client_closed");
                             return;
                         }
@@ -1233,6 +1272,7 @@ impl Gateway {
                 }
                 Ok(ChunkEvent::Data(chunk)) => {
                     last_data = Instant::now();
+                    last_keepalive = last_data;
                     if call.ttfb_ms.is_none() {
                         call.ttfb_ms = Some(
                             u64::try_from(last_data.saturating_duration_since(call.started).as_millis())
@@ -1257,6 +1297,7 @@ impl Gateway {
                         break;
                     }
                     if write_stream_chunk(writer, &chunk).is_err() {
+                        call.abandoned = true;
                         call.set_outcome("client_closed");
                         return;
                     }
@@ -1860,7 +1901,19 @@ impl Gateway {
         let token_cap = int_cap(call.limits.get("run_token_cap"));
         let max_requests = int_cap(call.limits.get("max_requests")).max(0);
         let want = policy::output_ceiling(&call.decision, &call.entry);
-        let in_cost = usage::cost_micro_usd(&Usage { input: call.input_estimate, ..Usage::default() }, price);
+        let base_in_cost = usage::cost_micro_usd(&Usage { input: call.input_estimate, ..Usage::default() }, price);
+        let cache_in_cost = match call.decision.cache_write_tier {
+            CacheWriteTier::None => 0,
+            CacheWriteTier::Short => {
+                usage::cost_micro_usd(&Usage { cache_write: call.input_estimate, ..Usage::default() }, price)
+            }
+            CacheWriteTier::Long => usage::cost_micro_usd(
+                &Usage { cache_write: call.input_estimate, cache_write_long: call.input_estimate, ..Usage::default() },
+                price,
+            ),
+        };
+        let tool_in_cost = usage::provider_tool_cost_micro_usd(call.decision.reserved_provider_tool_uses, price);
+        let in_cost = base_in_cost.max(cache_in_cost).saturating_add(tool_in_cost);
         let out_rate = usage::output_rate_micro_usd(price);
         let hold_secs = if call.hold_seconds > 0.0 {
             call.hold_seconds
@@ -1943,35 +1996,55 @@ impl Gateway {
 
         let ok = call.status.is_some_and(|s| (200..300).contains(&s));
         let blocked_verdict = call.verdict.as_ref().filter(|v| v.outcome == BLOCKED);
+        let has_final_usage = call.reading.complete && call.reading.saw_usage;
 
-        let spent = if let Some(v) = blocked_verdict {
-            if v.stage == "response" {
-                Usage {
-                    input: call.input_estimate,
-                    output: call.ceiling.unwrap_or(0),
-                    estimated: true,
-                    ..Usage::default()
-                }
+        let worst_case = || -> Usage {
+            let ceiling = call.ceiling.unwrap_or(0);
+            let visible_est = usage::estimate_tokens(call.reading.output_chars);
+            let mut u = if call.reading.saw_usage {
+                call.reading.usage.clone()
             } else {
-                Usage::default()
+                Usage { input: call.input_estimate, ..Usage::default() }
+            };
+            if u.input == 0 && u.cache_read == 0 && u.cache_write == 0 {
+                u.input = call.input_estimate;
             }
-        } else if (call.abandoned && call.sent && (call.status.is_none() || ok))
-            || (ok && call.outcome == "verdict_unreadable" && !call.reading.saw_usage)
+            u.output = u.output.max(ceiling).max(visible_est);
+            u.estimated = true;
+            u
+        };
+
+        let (spent, billed_tool_uses) = if let Some(v) = blocked_verdict {
+            if v.stage == "response" {
+                (
+                    Usage {
+                        input: call.input_estimate,
+                        output: call.ceiling.unwrap_or(0),
+                        estimated: true,
+                        ..Usage::default()
+                    },
+                    call.reading.provider_tool_uses.max(call.decision.reserved_provider_tool_uses),
+                )
+            } else {
+                (Usage::default(), 0)
+            }
+        } else if ok && has_final_usage {
+            (usage::settle(&call.reading, call.input_estimate), call.reading.provider_tool_uses)
+        } else if ok
+            || (call.abandoned && call.sent && call.status.is_none())
+            || (call.sent && call.status.is_none() && call.outcome == "timeout")
         {
-            Usage { input: call.input_estimate, output: call.ceiling.unwrap_or(0), estimated: true, ..Usage::default() }
-        } else if ok {
-            usage::settle(&call.reading, call.input_estimate)
+            (worst_case(), call.reading.provider_tool_uses.max(call.decision.reserved_provider_tool_uses))
         } else if call.reading.saw_usage {
-            call.reading.usage.clone()
-        } else if call.sent && call.status.is_none() && call.outcome == "timeout" {
-            Usage { input: call.input_estimate, estimated: true, ..Usage::default() }
+            (call.reading.usage.clone(), call.reading.provider_tool_uses)
         } else {
-            Usage::default()
+            (Usage::default(), 0)
         };
 
         let unmetered = call.entry.get("unmetered").and_then(Value::as_bool).unwrap_or(false);
         let price = if unmetered { None } else { call.entry.get("price").and_then(Value::as_object) };
-        let cost = usage::cost_micro_usd(&spent, price);
+        let cost = usage::cost_micro_usd(&spent, price)
+            .saturating_add(usage::provider_tool_cost_micro_usd(billed_tool_uses, price));
 
         let settled = match self.redis.settle(&SettleParams {
             run_id: &call.run_id,
@@ -2006,10 +2079,13 @@ impl Gateway {
             return;
         };
 
-        let tools_json = serde_json::to_string(&call.reading.tool_names.iter().take(32).collect::<Vec<_>>())
-            .unwrap_or_else(|_| "[]".to_owned());
-        let dropped_json = serde_json::to_string(&call.decision.dropped.iter().take(32).collect::<Vec<_>>())
-            .unwrap_or_else(|_| "[]".to_owned());
+        let tools_json = capped_json_string_list(&call.reading.tool_names, 32, 200, MAX_EVENT_TOOLS_JSON_BYTES);
+        let dropped_json = capped_json_string_list(
+            &call.decision.dropped,
+            32,
+            MAX_DROPPED_KEY_CHARS.saturating_add(15),
+            MAX_EVENT_DROPPED_JSON_BYTES,
+        );
         let duration_ms =
             u64::try_from(Instant::now().saturating_duration_since(call.started).as_millis()).unwrap_or(u64::MAX);
         let route_kind = call.route.as_ref().map_or(routes::DIRECT, |r| r.kind.as_str());
@@ -2038,7 +2114,7 @@ impl Gateway {
             ("tools".to_owned(), tools_json),
             ("provider_tool_uses".to_owned(), call.reading.provider_tool_uses.to_string()),
             ("dropped".to_owned(), dropped_json),
-            ("request_bytes".to_owned(), call.payload.len().to_string()),
+            ("request_bytes".to_owned(), call.request_bytes.to_string()),
             ("response_bytes".to_owned(), call.response_bytes.to_string()),
             ("ttfb_ms".to_owned(), call.ttfb_ms.map_or_else(String::new, |t| t.to_string())),
             ("duration_ms".to_owned(), duration_ms.to_string()),
@@ -2388,7 +2464,83 @@ fn models_listing(dialect: Dialect, data: &Map<String, Value>) -> Value {
     json!({ "object": "list", "data": items })
 }
 
+fn capped_json_string_list(items: &[String], max_items: usize, max_item_chars: usize, max_bytes: usize) -> String {
+    let mut kept: Vec<String> = Vec::new();
+    let mut encoded = "[]".to_owned();
+    for item in items.iter().take(max_items) {
+        let short: String = item.chars().take(max_item_chars).collect();
+        kept.push(short);
+        match serde_json::to_string(&kept) {
+            Ok(next) if next.len() <= max_bytes => encoded = next,
+            _ => {
+                let _ = kept.pop();
+                break;
+            }
+        }
+    }
+    encoded
+}
+
+fn check_json_complexity(raw: &[u8], max_values: usize, max_depth: usize) -> GatewayResult<()> {
+    let mut in_string = false;
+    let mut escaped = false;
+    let mut depth = 0usize;
+    let mut values = 0usize;
+    for &b in raw {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_string = false;
+            }
+        } else {
+            match b {
+                b'"' => in_string = true,
+                b'{' | b'[' => {
+                    depth = depth.saturating_add(1);
+                    if depth > max_depth {
+                        return Err(Deny::new(
+                            ErrorKind::InvalidRequest,
+                            "the request body JSON exceeds maximum nesting depth",
+                            "json",
+                        )
+                        .boxed());
+                    }
+                    values = values.saturating_add(1);
+                    if values > max_values {
+                        return Err(Deny::new(
+                            ErrorKind::InvalidRequest,
+                            "the request body JSON exceeds structural complexity limits",
+                            "json",
+                        )
+                        .boxed());
+                    }
+                }
+                b'}' | b']' => {
+                    depth = depth.saturating_sub(1);
+                }
+                b',' | b':' => {
+                    values = values.saturating_add(1);
+                    if values > max_values {
+                        return Err(Deny::new(
+                            ErrorKind::InvalidRequest,
+                            "the request body JSON exceeds structural complexity limits",
+                            "json",
+                        )
+                        .boxed());
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok(())
+}
+
 fn parse_json_strict(raw: &[u8]) -> GatewayResult<Value> {
+    check_json_complexity(raw, MAX_JSON_VALUES, MAX_JSON_DEPTH)?;
     serde_json::from_slice::<Value>(raw)
         .map_err(|_| Deny::new(ErrorKind::InvalidRequest, "the request body is not valid JSON", "json").boxed())
 }
@@ -2525,6 +2677,9 @@ mod tests {
                 dropped: Vec::new(),
                 headers: BTreeMap::new(),
                 inline_bytes: 0,
+                inline_media: usage::InlineMedia::default(),
+                cache_write_tier: CacheWriteTier::None,
+                reserved_provider_tool_uses: 0,
             };
             let mut call = CallState::new(
                 "req_1".to_owned(),

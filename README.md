@@ -1,7 +1,6 @@
-# lightcone
+# HELIOSPHERE SECURITY LIGHTCONE
 
-DNS-pinned, Fernet-custodied, Redis-metered dual-port model gateway for Heliosphere agent runs,
-written in slim Rust (`#![forbid(unsafe_code)]`, no `tokio`, no `hyper`, no `reqwest`, no `openssl-sys`).
+Dual-port model gateway for Heliosphere agent runs, written in slim Rust (`#![forbid(unsafe_code)]`, no `tokio`, no `hyper`, no `reqwest`, no `openssl-sys`).
 
 - **License:** [GPL-3.0-only](LICENSE)
 - **Trademark Policy:** [TRADEMARKS.md](TRADEMARKS.md)

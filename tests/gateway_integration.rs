@@ -154,7 +154,12 @@ impl RedisStore for MockRedis {
         }
         if params.token_cap >= 0 {
             let used = i64::try_from(
-                acct.input.saturating_add(acct.output).saturating_add(held_tokens).saturating_add(params.in_tokens),
+                acct.input
+                    .saturating_add(acct.output)
+                    .saturating_add(acct.cache_read)
+                    .saturating_add(acct.cache_write)
+                    .saturating_add(held_tokens)
+                    .saturating_add(params.in_tokens),
             )
             .unwrap_or(i64::MAX);
             let free = params.token_cap.saturating_sub(used);
@@ -216,7 +221,10 @@ impl RedisStore for MockRedis {
             acct.estimated = acct.estimated.saturating_add(1);
         }
         acct.settled = acct.settled.saturating_add(1);
-        Ok(Some((acct.cost_micro_usd, acct.input.saturating_add(acct.output))))
+        Ok(Some((
+            acct.cost_micro_usd,
+            acct.input.saturating_add(acct.output).saturating_add(acct.cache_read).saturating_add(acct.cache_write),
+        )))
     }
 
     fn record_event(&self, run_id: &str, fields: &[(String, String)], increment_flags: bool) -> Result<(), String> {
@@ -1434,4 +1442,597 @@ fn dial_pool_reuses_and_isolates_by_policy_key() {
     // Same policy scope DOES reuse socket!
     assert!(pool.take(&key_a).is_some());
     assert!(pool.take(&key_a).is_none());
+}
+
+#[test]
+fn f1_idle_connections_cannot_starve_other_peers_or_healthcheck() {
+    let custody = Arc::new(StaticCustody::new(CUSTODY_KEY).unwrap_or_else(|_| StaticCustody::unavailable()));
+    let redis = Arc::new(MockRedis::default());
+    redis.install_run(RUN_ID, RUN_TOKEN, 3600.0);
+    let platform = Arc::new(MockPlatform::new(&custody));
+    let upstream =
+        Arc::new(MockUpstream::new(Box::new(|_, _| Ok(MockUpstream::json_response(200, &anthropic_ok_reply(), &[])))));
+    let config = Config {
+        platform_token: ADMIN_TOKEN.to_owned(),
+        agent_head_deadline: Duration::from_millis(350),
+        max_inflight: 32,
+        ..Config::default()
+    };
+    let gw = Arc::new(Gateway::new(
+        config,
+        Arc::clone(&redis) as Arc<dyn RedisStore>,
+        Arc::clone(&platform) as Arc<dyn PlatformClient>,
+        Arc::clone(&upstream) as Arc<dyn UpstreamTransport>,
+        Arc::clone(&custody) as Arc<dyn CustodyProvider>,
+    ));
+    // Bind dual-stack [::]:0 so ::1 and 127.0.0.1 present distinct peer IPs to the listener.
+    let dual_stack = spawn_agent_server(SocketAddr::from(([0u16; 8], 0)), Arc::clone(&gw));
+    let (port, has_dual_stack) = if let Ok((bound, _)) = dual_stack {
+        (bound.port(), true)
+    } else {
+        let Ok((bound, _)) = spawn_agent_server(SocketAddr::from(([127, 0, 0, 1], 0)), Arc::clone(&gw)) else {
+            return;
+        };
+        (bound.port(), false)
+    };
+
+    // 1. Open 24 idle connections from one peer IP (::1 if dual-stack, else 127.0.0.1) — exceeds MAX_PRE_HEAD_PER_IP=16.
+    let attacker_target = if has_dual_stack {
+        SocketAddr::from(([0, 0, 0, 0, 0, 0, 0, 1], port))
+    } else {
+        SocketAddr::from(([127, 0, 0, 1], port))
+    };
+    let mut attacker_conns = Vec::new();
+    for _ in 0..24 {
+        if let Ok(s) = TcpStream::connect(attacker_target) {
+            let _ = s.set_read_timeout(Some(Duration::from_millis(800)));
+            attacker_conns.push(s);
+        }
+    }
+    thread::sleep(Duration::from_millis(40));
+
+    // When dual-stack is available, a distinct peer (127.0.0.1) succeeds immediately with 200 OK AND healthcheck passes!
+    if has_dual_stack {
+        let auth = Harness::auth_header();
+        let ok = send_http(
+            SocketAddr::from(([127, 0, 0, 1], port)),
+            "POST",
+            "/anthropic/v1/messages",
+            &[("Authorization", &auth), ("Content-Type", "application/json")],
+            br#"{"model":"claude","max_tokens":16,"messages":[{"role":"user","content":"hi"}]}"#,
+        );
+        assert_eq!(ok.status, 200);
+        assert!(run_healthcheck(port).is_ok());
+    }
+
+    // 2. Excess connections above per-IP limit got immediate 503s, and held idle connections expire quickly with 408.
+    let mut saw_503 = 0usize;
+    let mut saw_408 = 0usize;
+    for mut s in attacker_conns {
+        let mut resp = String::new();
+        let _ = s.read_to_string(&mut resp);
+        if resp.starts_with("HTTP/1.1 503 ") {
+            saw_503 = saw_503.saturating_add(1);
+        } else if resp.starts_with("HTTP/1.1 408 ") {
+            saw_408 = saw_408.saturating_add(1);
+        }
+    }
+    assert!(saw_503 >= 8, "expected excess idle connections above per-IP cap to get immediate 503 (got {saw_503})");
+    assert!(saw_408 >= 1, "expected held idle connections to expire with 408 on short head deadline (got {saw_408})");
+
+    // 3. After the short head deadline expires, the listener immediately serves requests and healthcheck cleanly.
+    assert!(run_healthcheck(port).is_ok());
+}
+
+#[test]
+fn f2_run_token_cap_counts_prompt_cache_tokens() {
+    let h = Harness::start();
+    if let Ok(mut g) = h.platform.grant.lock()
+        && let Some(limits) = g.get_mut("limits").and_then(Value::as_object_mut)
+    {
+        limits.insert("run_token_cap".to_owned(), json!(500));
+        limits.insert("run_usd_cap".to_owned(), Value::Null);
+    }
+    h.gateway.clear_caches();
+
+    // Unmetered/cached response: tiny uncached input/output (10 + 10), large cache_read (1000).
+    h.upstream.set_handler(Box::new(|_, _| {
+        Ok(MockUpstream::json_response(
+            200,
+            &json!({
+                "id": "msg_cache",
+                "type": "message",
+                "role": "assistant",
+                "model": "claude-up",
+                "content": [{"type": "text", "text": "ok"}],
+                "stop_reason": "end_turn",
+                "usage": {
+                    "input_tokens": 10,
+                    "output_tokens": 10,
+                    "cache_read_input_tokens": 1000,
+                    "cache_creation_input_tokens": 0
+                }
+            }),
+            &[],
+        ))
+    }));
+
+    let first = h.post_anthropic(&json!({
+        "model": "claude",
+        "max_tokens": 256,
+        "messages": [{"role": "user", "content": "hi"}]
+    }));
+    assert_eq!(first.status, 200);
+
+    // Total metered tokens = 10 + 10 + 1000 = 1020 > 500 -> run must be latched immediately!
+    if let Ok(st) = h.redis.state.lock() {
+        assert_eq!(st.latches.get(RUN_ID).map(String::as_str), Some("budget:cap"));
+    }
+
+    let second = h.post_anthropic(&json!({
+        "model": "claude",
+        "max_tokens": 256,
+        "messages": [{"role": "user", "content": "again"}]
+    }));
+    assert_eq!(second.status, 403);
+    assert_eq!(second.headers.get("x-aegis-error-code").map(String::as_str), Some(CODE_BUDGET));
+}
+
+#[test]
+fn f3_json_complexity_and_body_memory_budget_rejected() {
+    // 1. Element-heavy JSON array on count_tokens rejected with 400 before parsing full Value tree.
+    let h = Harness::start();
+    let mut raw = String::from(r#"{"model":"claude","messages":["#);
+    for i in 0..200_005 {
+        if i > 0 {
+            raw.push(',');
+        }
+        raw.push('0');
+    }
+    raw.push_str("]}");
+
+    let auth = Harness::auth_header();
+    let r = send_http(
+        h.agent_addr,
+        "POST",
+        "/anthropic/v1/messages/count_tokens",
+        &[("Authorization", &auth), ("Content-Type", "application/json")],
+        raw.as_bytes(),
+    );
+    assert_eq!(r.status, 400);
+    assert_eq!(h.upstream.requests.lock().map_or(99, |v| v.len()), 0);
+
+    // 2. Process-wide body memory budget returns 429 when exceeded.
+    let small_mem = Harness::start_with_config(Config {
+        platform_token: ADMIN_TOKEN.to_owned(),
+        max_inflight_body_bytes: 2048,
+        ..Config::default()
+    });
+    let big_text = "x".repeat(4096);
+    let r_mem = small_mem.post_anthropic(&json!({
+        "model": "claude",
+        "max_tokens": 16,
+        "messages": [{"role": "user", "content": big_text}]
+    }));
+    assert_eq!(r_mem.status, 429);
+    assert_eq!(r_mem.headers.get("retry-after").map(String::as_str), Some("1"));
+}
+
+#[test]
+fn f4_huge_unknown_json_key_is_truncated_in_redis_event_stream() {
+    let h = Harness::start();
+    let huge_key = "a".repeat(100_000);
+    let mut body = serde_json::Map::new();
+    body.insert("model".to_owned(), json!("claude"));
+    body.insert("max_tokens".to_owned(), json!(64));
+    body.insert("messages".to_owned(), json!([{"role": "user", "content": "hi"}]));
+    body.insert(huge_key, json!(0));
+
+    let r = h.post_anthropic(&Value::Object(body));
+    assert_eq!(r.status, 200);
+
+    if let Ok(st) = h.redis.state.lock() {
+        let ev = st.events.get(RUN_ID).and_then(|v| v.first());
+        let dropped = ev.and_then(|e| e.get("dropped")).map_or("", String::as_str);
+        assert!(dropped.len() <= 4096, "dropped event field too large: {} bytes", dropped.len());
+        let parsed: Vec<String> = serde_json::from_str(dropped).unwrap_or_default();
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed.first().map(|s| s.chars().count()), Some(64));
+    }
+}
+
+#[test]
+fn f5_upstream_first_byte_and_buffered_timeout_book_worst_case_output() {
+    // 1. First-byte timeout before status line -> books input_estimate + ceiling!
+    let h = Harness::start();
+    h.upstream.set_handler(Box::new(|_, _| Err(UpstreamOpenError::Timeout("timed out".to_owned()))));
+
+    let req_body = json!({"model": "claude", "max_tokens": 1000, "messages": [{"role": "user", "content": "hi"}]});
+    let est_in =
+        usage::estimate_input(u64::try_from(serde_json::to_vec(&req_body).unwrap_or_default().len()).unwrap_or(0), 0);
+    let r = h.post_anthropic(&req_body);
+    assert_eq!(r.status, 504);
+
+    if let Ok(st) = h.redis.state.lock()
+        && let Some(acct) = st.ledgers.get(RUN_ID)
+    {
+        assert_eq!((acct.input, acct.output, acct.estimated, acct.settled), (est_in, 1000, 1, 1));
+        assert!(acct.cost_micro_usd >= 2000);
+        assert_eq!((acct.reserved_micro_usd, acct.reserved_tokens), (0, 0));
+    }
+
+    // 2. Buffered body timeout after status 200 -> also books worst-case output!
+    let h2 = Harness::start_with_config(Config {
+        platform_token: ADMIN_TOKEN.to_owned(),
+        connect_timeout_seconds: 0.01,
+        request_timeout_seconds: 0.05,
+        ..Config::default()
+    });
+    h2.upstream.set_handler(Box::new(|_, _| {
+        let mut headers = BTreeMap::new();
+        headers.insert("content-type".to_owned(), "application/json".to_owned());
+        let mut steps = VecDeque::new();
+        steps.push_back(ScriptStep::Data(br#"{"id":"msg_1","type":"message","#.to_vec()));
+        steps.push_back(ScriptStep::Pause(Duration::from_millis(80)));
+        Ok(Box::new(MockUpstreamResponse { status: 200, headers, steps }))
+    }));
+    let r2 = h2.post_anthropic(&req_body);
+    assert_eq!(r2.status, 504);
+    if let Ok(st) = h2.redis.state.lock()
+        && let Some(acct) = st.ledgers.get(RUN_ID)
+    {
+        assert_eq!((acct.input, acct.output, acct.estimated, acct.settled), (est_in, 1000, 1, 1));
+    }
+}
+
+#[test]
+fn f6_inline_pdf_and_cache_control_reservation_enforces_cap() {
+    // 1. Tiny base64 PDF cannot bypass run_usd_cap via base64-length pricing.
+    let h = Harness::start();
+    if let Ok(mut g) = h.platform.grant.lock()
+        && let Some(limits) = g.get_mut("limits").and_then(Value::as_object_mut)
+    {
+        // $0.05 = 50,000 micro-USD; a 200k-token PDF ceiling at 1.0 micro-USD/tok = 200,000 micro-USD > 50,000!
+        limits.insert("run_usd_cap".to_owned(), json!(0.05));
+    }
+    h.gateway.clear_caches();
+
+    let pdf_r = h.post_anthropic(&json!({
+        "model": "claude",
+        "max_tokens": 16,
+        "messages": [{
+            "role": "user",
+            "content": [{
+                "type": "document",
+                "source": {"type": "base64", "media_type": "application/pdf", "data": "JVBERi0xLjQK"}
+            }]
+        }]
+    }));
+    assert_eq!(pdf_r.status, 403);
+    assert_eq!(pdf_r.headers.get("x-aegis-error-code").map(String::as_str), Some(CODE_BUDGET));
+    assert_eq!(h.upstream.requests.lock().map_or(99, |v| v.len()), 0);
+
+    // 2. 1h cache_control reserves at cache_write_long rate (1.25 * 1.6 = 2.0 micro-USD/tok), not 1.0!
+    let h2 = Harness::start();
+    let prompt = "word ".repeat(600); // ~3000 bytes -> ~1000 input tokens
+    let body = json!({
+        "model": "claude",
+        "max_tokens": 256,
+        "cache_control": {"type": "ephemeral", "ttl": "1h"},
+        "messages": [{"role": "user", "content": prompt}]
+    });
+    // Base input ~1000*1 + output 256*2 = ~1512 micro-USD; with 1h cache_write_long: ~1000*2 + 512 = ~2512 micro-USD.
+    // Set cap at 0.0020 USD (2000 micro-USD): would pass under 1x input pricing, must fail under 2x cache_write_long!
+    if let Ok(mut g) = h2.platform.grant.lock()
+        && let Some(limits) = g.get_mut("limits").and_then(Value::as_object_mut)
+    {
+        limits.insert("run_usd_cap".to_owned(), json!(0.0020));
+    }
+    h2.gateway.clear_caches();
+
+    let cc_r = h2.post_anthropic(&body);
+    assert_eq!(cc_r.status, 403);
+    assert_eq!(cc_r.headers.get("x-aegis-error-code").map(String::as_str), Some(CODE_BUDGET));
+    assert_eq!(h2.upstream.requests.lock().map_or(99, |v| v.len()), 0);
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn f8_abandoned_and_cutoff_sse_stream_books_worst_case_output() {
+    // 1. Client disconnects mid-SSE stream after Anthropic message_start (saw_usage=true, output_tokens=1, complete=false)
+    //    -> must book ceiling (2000) for output, NOT 1 or visible text!
+    let h = Harness::start_with_config(Config {
+        platform_token: ADMIN_TOKEN.to_owned(),
+        keepalive_seconds: 0.02,
+        ..Config::default()
+    });
+    let sent_start = Arc::new(AtomicBool::new(false));
+    let ss_clone = Arc::clone(&sent_start);
+    h.upstream.set_handler(Box::new(move |_, _| {
+        ss_clone.store(true, Ordering::Release);
+        let mut headers = BTreeMap::new();
+        headers.insert("content-type".to_owned(), "text/event-stream".to_owned());
+        let mut steps = VecDeque::new();
+        steps.push_back(ScriptStep::Data(
+            b"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"model\":\"claude-up\",\"usage\":{\"input_tokens\":100,\"cache_read_input_tokens\":500,\"output_tokens\":1}}}\n\n"
+                .to_vec(),
+        ));
+        steps.push_back(ScriptStep::Data(
+            b"event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"hi\"}}\n\n"
+                .to_vec(),
+        ));
+        for _ in 0..40 {
+            steps.push_back(ScriptStep::Pause(Duration::from_millis(20)));
+        }
+        Ok(Box::new(MockUpstreamResponse { status: 200, headers, steps }))
+    }));
+
+    let body_val = json!({"model": "claude", "max_tokens": 2000, "stream": true, "messages": [{"role": "user", "content": "think hard"}]});
+    let body_bytes = serde_json::to_vec(&body_val).unwrap_or_default();
+
+    let sock_ok = TcpStream::connect(h.agent_addr);
+    assert!(sock_ok.is_ok());
+    if let Ok(mut sock) = sock_ok {
+        let _ = sock.set_read_timeout(Some(Duration::from_secs(2)));
+        let req = format!(
+            "POST /anthropic/v1/messages HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            Harness::auth_header(),
+            body_bytes.len()
+        );
+        let _ = sock.write_all(req.as_bytes());
+        let _ = sock.write_all(&body_bytes);
+        let _ = sock.flush();
+        // Wait until response headers + first SSE event arrive, then hang up mid-stream!
+        let mut buf = [0u8; 512];
+        let _ = sock.read(&mut buf);
+        for _ in 0..50 {
+            if sent_start.load(Ordering::Acquire) {
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        thread::sleep(Duration::from_millis(20));
+        drop(sock);
+    }
+
+    for _ in 0..100 {
+        if h.gateway.inflight_count() == 0
+            && h.redis.state.lock().ok().and_then(|s| s.ledgers.get(RUN_ID).map(|a| a.settled)) == Some(1)
+        {
+            break;
+        }
+        thread::sleep(Duration::from_millis(15));
+    }
+
+    if let Ok(st) = h.redis.state.lock() {
+        let acct = st.ledgers.get(RUN_ID);
+        assert!(acct.is_some());
+        if let Some(acct) = acct {
+            assert_eq!(acct.output, 2000, "abandoned SSE stream must book ceiling output");
+            assert_eq!(acct.input, 100);
+            assert_eq!(acct.cache_read, 500);
+            assert_eq!(acct.estimated, 1);
+            assert_eq!((acct.reserved_micro_usd, acct.reserved_tokens), (0, 0));
+        }
+        assert_eq!(
+            st.events.get(RUN_ID).and_then(|v| v.first()).and_then(|e| e.get("outcome")).map(String::as_str),
+            Some("client_closed")
+        );
+    }
+
+    // 2. Gateway-initiated stream cut (idle timeout before completion) also books ceiling!
+    let h2 = Harness::start_with_config(Config {
+        platform_token: ADMIN_TOKEN.to_owned(),
+        keepalive_seconds: 0.01,
+        stream_idle_seconds: 0.04,
+        ..Config::default()
+    });
+    h2.upstream.set_handler(Box::new(|_, _| {
+        let mut headers = BTreeMap::new();
+        headers.insert("content-type".to_owned(), "text/event-stream".to_owned());
+        let mut steps = VecDeque::new();
+        steps.push_back(ScriptStep::Data(
+            b"data: {\"id\":\"1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"x\"},\"finish_reason\":null}]}\n\n"
+                .to_vec(),
+        ));
+        steps.push_back(ScriptStep::Pause(Duration::from_millis(60)));
+        steps.push_back(ScriptStep::TimeoutTick);
+        Ok(Box::new(MockUpstreamResponse { status: 200, headers, steps }))
+    }));
+
+    let r_cut = h2.post_chat(&json!({
+        "model": "gpt",
+        "stream": true,
+        "max_completion_tokens": 1500,
+        "messages": [{"role": "user", "content": "reason"}]
+    }));
+    assert_eq!(r_cut.status, 200);
+    if let Ok(st) = h2.redis.state.lock()
+        && let Some(acct) = st.ledgers.get(RUN_ID)
+    {
+        assert_eq!(acct.output, 1500, "idle-timeout cut SSE stream must book ceiling output");
+        assert_eq!(acct.estimated, 1);
+    }
+}
+
+#[test]
+fn f9_completed_chat_stream_without_usage_books_ceiling() {
+    let h = Harness::start();
+    if let Ok(mut g) = h.platform.grant.lock()
+        && let Some(gpt) = g.get_mut("models").and_then(|m| m.get_mut("gpt")).and_then(Value::as_object_mut)
+    {
+        gpt.insert("compat".to_owned(), json!({"usage_in_stream": false}));
+    }
+    h.gateway.clear_caches();
+
+    // Stream finishes cleanly with [DONE] and tiny visible text ("yes"), but NO usage chunk!
+    h.upstream.set_handler(Box::new(|_, _| {
+        let mut headers = BTreeMap::new();
+        headers.insert("content-type".to_owned(), "text/event-stream".to_owned());
+        let mut steps = VecDeque::new();
+        steps.push_back(ScriptStep::Data(
+            b"data: {\"id\":\"1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"yes\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
+                .to_vec(),
+        ));
+        Ok(Box::new(MockUpstreamResponse { status: 200, headers, steps }))
+    }));
+
+    let r = h.post_chat(&json!({
+        "model": "gpt",
+        "stream": true,
+        "max_completion_tokens": 1200,
+        "messages": [{"role": "user", "content": "think deeply and answer yes or no"}]
+    }));
+    assert_eq!(r.status, 200);
+
+    if let Ok(st) = h.redis.state.lock()
+        && let Some(acct) = st.ledgers.get(RUN_ID)
+    {
+        assert_eq!(acct.output, 1200, "stream without provider usage must book output ceiling, not visible text");
+        assert_eq!(acct.estimated, 1);
+    }
+}
+
+#[test]
+fn f10_provider_tool_fees_reserved_and_billed_against_usd_cap() {
+    let h = Harness::start();
+    if let Ok(mut g) = h.platform.grant.lock() {
+        if let Some(params) = g.get_mut("params").and_then(Value::as_object_mut) {
+            params.insert("provider_tools".to_owned(), json!(["web_search"]));
+        }
+        if let Some(limits) = g.get_mut("limits").and_then(Value::as_object_mut) {
+            // $0.03 = 30,000 micro-USD.
+            limits.insert("run_usd_cap".to_owned(), json!(0.03));
+        }
+    }
+    h.gateway.clear_caches();
+
+    // 1. max_uses: 10 reserves 10 * $0.01 = $0.10 > $0.03 cap -> refused before reaching upstream!
+    let denied = h.post_anthropic(&json!({
+        "model": "claude",
+        "max_tokens": 64,
+        "tools": [{"type": "web_search_20260209", "name": "web_search", "max_uses": 10}],
+        "messages": [{"role": "user", "content": "search everything"}]
+    }));
+    assert_eq!(denied.status, 403);
+    assert_eq!(denied.headers.get("x-aegis-error-code").map(String::as_str), Some(CODE_BUDGET));
+    assert_eq!(h.upstream.requests.lock().map_or(99, |v| v.len()), 0);
+
+    // 2. Fresh run: max_uses: 1 passes reserve ($0.01), but upstream reports 4 server_tool_use calls ($0.04) -> latches!
+    let h2 = Harness::start();
+    if let Ok(mut g) = h2.platform.grant.lock() {
+        if let Some(params) = g.get_mut("params").and_then(Value::as_object_mut) {
+            params.insert("provider_tools".to_owned(), json!(["web_search"]));
+        }
+        if let Some(limits) = g.get_mut("limits").and_then(Value::as_object_mut) {
+            limits.insert("run_usd_cap".to_owned(), json!(0.03));
+        }
+    }
+    h2.gateway.clear_caches();
+    h2.upstream.set_handler(Box::new(|_, _| {
+        Ok(MockUpstream::json_response(
+            200,
+            &json!({
+                "id": "msg_ws",
+                "type": "message",
+                "role": "assistant",
+                "model": "claude-up",
+                "content": [{"type": "text", "text": "done"}],
+                "stop_reason": "end_turn",
+                "usage": {
+                    "input_tokens": 50,
+                    "output_tokens": 10,
+                    "server_tool_use": {"web_search_requests": 4}
+                }
+            }),
+            &[],
+        ))
+    }));
+
+    let ok = h2.post_anthropic(&json!({
+        "model": "claude",
+        "max_tokens": 64,
+        "tools": [{"type": "web_search_20260209", "name": "web_search", "max_uses": 1}],
+        "messages": [{"role": "user", "content": "search once"}]
+    }));
+    assert_eq!(ok.status, 200);
+    if let Ok(st) = h2.redis.state.lock() {
+        let cost = st.ledgers.get(RUN_ID).map_or(0, |a| a.cost_micro_usd);
+        assert!(cost >= 40_000, "expected provider tool fees to be billed (got {cost} micro-USD)");
+        assert_eq!(st.latches.get(RUN_ID).map(String::as_str), Some("budget:cap"));
+    }
+}
+
+#[test]
+fn f11_admin_listener_limits_idle_connections_per_ip() {
+    let custody = Arc::new(StaticCustody::new(CUSTODY_KEY).unwrap_or_else(|_| StaticCustody::unavailable()));
+    let redis = Arc::new(MockRedis::default());
+    let platform = Arc::new(MockPlatform::new(&custody));
+    let upstream =
+        Arc::new(MockUpstream::new(Box::new(|_, _| Ok(MockUpstream::json_response(200, &anthropic_ok_reply(), &[])))));
+    let gw = Arc::new(Gateway::new(
+        Config {
+            platform_token: ADMIN_TOKEN.to_owned(),
+            admin_head_deadline: Duration::from_millis(300),
+            ..Config::default()
+        },
+        Arc::clone(&redis) as Arc<dyn RedisStore>,
+        Arc::clone(&platform) as Arc<dyn PlatformClient>,
+        Arc::clone(&upstream) as Arc<dyn UpstreamTransport>,
+        Arc::clone(&custody) as Arc<dyn CustodyProvider>,
+    ));
+
+    let dual_stack = spawn_admin_server(SocketAddr::from(([0u16; 8], 0)), Arc::clone(&gw));
+    let (port, has_dual_stack) = if let Ok((bound, _)) = dual_stack {
+        (bound.port(), true)
+    } else {
+        let Ok((bound, _)) = spawn_admin_server(SocketAddr::from(([127, 0, 0, 1], 0)), Arc::clone(&gw)) else {
+            return;
+        };
+        (bound.port(), false)
+    };
+
+    let attacker_target = if has_dual_stack {
+        SocketAddr::from(([0, 0, 0, 0, 0, 0, 0, 1], port))
+    } else {
+        SocketAddr::from(([127, 0, 0, 1], port))
+    };
+    let mut idle_conns = Vec::new();
+    for _ in 0..16 {
+        if let Ok(s) = TcpStream::connect(attacker_target) {
+            let _ = s.set_read_timeout(Some(Duration::from_millis(700)));
+            idle_conns.push(s);
+        }
+    }
+    thread::sleep(Duration::from_millis(40));
+
+    if has_dual_stack {
+        let admin_auth = format!("Bearer {ADMIN_TOKEN}");
+        assert_eq!(send_http(SocketAddr::from(([127, 0, 0, 1], port)), "GET", "/healthz", &[], &[]).status, 200);
+        assert_eq!(
+            send_http(
+                SocketAddr::from(([127, 0, 0, 1], port)),
+                "GET",
+                "/stats",
+                &[("Authorization", &admin_auth)],
+                &[],
+            )
+            .status,
+            200
+        );
+    }
+
+    let mut saw_503 = 0usize;
+    let mut saw_408 = 0usize;
+    for mut s in idle_conns {
+        let mut resp = String::new();
+        let _ = s.read_to_string(&mut resp);
+        if resp.starts_with("HTTP/1.1 503 ") {
+            saw_503 = saw_503.saturating_add(1);
+        } else if resp.starts_with("HTTP/1.1 408 ") {
+            saw_408 = saw_408.saturating_add(1);
+        }
+    }
+    assert!(saw_503 >= 8, "expected per-IP excess idle admin conns to get 503 (got {saw_503})");
+    assert!(saw_408 >= 1, "expected held idle admin conns to expire with 408 (got {saw_408})");
 }

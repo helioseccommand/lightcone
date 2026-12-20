@@ -9,9 +9,30 @@ use serde_json::{Map, Value, json};
 
 use super::Dialect;
 use super::errors::ErrorKind;
+use super::usage::InlineMedia;
 
 pub const DEFAULT_OUTPUT_CEILING: u64 = 32_000;
 pub const DEFAULT_ANTHROPIC_VERSION: &str = "2023-06-01";
+pub const MAX_DROPPED_KEY_CHARS: usize = 64;
+const MAX_DROPPED_KEYS: usize = 64;
+const DEFAULT_PROVIDER_TOOL_RESERVE_USES: u64 = 5;
+
+const RESPONSES_INPUT_ITEM_TYPES: [&str; 14] = [
+    "message",
+    "function_call",
+    "function_call_output",
+    "custom_tool_call",
+    "custom_tool_call_output",
+    "local_shell_call",
+    "local_shell_call_output",
+    "shell_call",
+    "shell_call_output",
+    "apply_patch_call",
+    "apply_patch_call_output",
+    "computer_call",
+    "computer_call_output",
+    "reasoning",
+];
 
 pub const REMOTE_MCP: &str = "remote_mcp";
 pub const WEB_FETCH: &str = "web_fetch";
@@ -108,8 +129,8 @@ const RESPONSES_KEYS: [&str; 18] = [
     "top_logprobs",
 ];
 
-const RESPONSES_CLIENT_TOOLS: [&str; 8] =
-    ["function", "custom", "local_shell", "shell", "apply_patch", "computer_use_preview", "computer_use", "computer"];
+const RESPONSES_CLIENT_TOOLS: [&str; 7] =
+    ["function", "custom", "local_shell", "apply_patch", "computer_use_preview", "computer_use", "computer"];
 
 pub const CONTROLLED_PARAMS: [&str; 39] = [
     "model",
@@ -180,6 +201,14 @@ impl fmt::Display for Refusal {
 
 impl std::error::Error for Refusal {}
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum CacheWriteTier {
+    #[default]
+    None,
+    Short,
+    Long,
+}
+
 #[derive(Debug, Clone)]
 pub struct Decision {
     pub body: Map<String, Value>,
@@ -191,6 +220,9 @@ pub struct Decision {
     pub dropped: Vec<String>,
     pub headers: BTreeMap<String, String>,
     pub inline_bytes: u64,
+    pub inline_media: InlineMedia,
+    pub cache_write_tier: CacheWriteTier,
+    pub reserved_provider_tool_uses: u64,
 }
 
 impl Decision {
@@ -332,20 +364,92 @@ fn provider_tool(family: &str, allowed: &BTreeSet<String>, where_at: &str) -> Re
     ))
 }
 
+fn push_dropped(dropped: &mut Vec<String>, key: &str) {
+    if dropped.len() < MAX_DROPPED_KEYS {
+        dropped.push(key.chars().take(MAX_DROPPED_KEY_CHARS).collect());
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InlineKind {
+    Image,
+    Document,
+    Audio,
+}
+
+fn classify_data_url(url: &str) -> InlineKind {
+    let rest = url.strip_prefix("data:").unwrap_or("");
+    let header = rest.split_once(',').map_or(rest, |(h, _)| h);
+    let mime = header.split_once(';').map_or(header, |(m, _)| m).trim();
+    let lower: String = mime.chars().take(32).collect::<String>().to_ascii_lowercase();
+    if lower.starts_with("image/") {
+        InlineKind::Image
+    } else if lower.starts_with("audio/") {
+        InlineKind::Audio
+    } else {
+        InlineKind::Document
+    }
+}
+
+fn classify_media_type(block_kind: &str, media_type: Option<&str>) -> InlineKind {
+    let Some(mt) = media_type else {
+        return InlineKind::Document;
+    };
+    let lower: String = mt.trim().chars().take(32).collect::<String>().to_ascii_lowercase();
+    if block_kind == "image" && lower.starts_with("image/") {
+        InlineKind::Image
+    } else if lower.starts_with("audio/") {
+        InlineKind::Audio
+    } else {
+        InlineKind::Document
+    }
+}
+
 struct Scan<'a> {
     allowed: &'a BTreeSet<String>,
-    inline_bytes: u64,
+    media: InlineMedia,
+    cache_write_tier: CacheWriteTier,
+    provider_tool_uses: u64,
 }
 
 impl<'a> Scan<'a> {
     const fn new(allowed: &'a BTreeSet<String>) -> Self {
-        Self { allowed, inline_bytes: 0 }
+        Self {
+            allowed,
+            media: InlineMedia { bytes: 0, images: 0, documents: 0, audio: 0, audio_bytes: 0 },
+            cache_write_tier: CacheWriteTier::None,
+            provider_tool_uses: 0,
+        }
     }
 
-    fn inline(&mut self, data: Option<&Value>) {
-        if let Some(Value::String(s)) = data {
+    const fn note_provider_tool_uses(&mut self, uses: u64) {
+        self.provider_tool_uses = self.provider_tool_uses.saturating_add(uses);
+    }
+
+    fn inline_typed(&mut self, data: Option<&Value>, kind: InlineKind) {
+        if let Some(Value::String(s)) = data
+            && !s.is_empty()
+        {
             let n = u64::try_from(s.chars().count()).unwrap_or(u64::MAX);
-            self.inline_bytes = self.inline_bytes.saturating_add(n);
+            self.media.bytes = self.media.bytes.saturating_add(n);
+            match kind {
+                InlineKind::Image => self.media.images = self.media.images.saturating_add(1),
+                InlineKind::Document => self.media.documents = self.media.documents.saturating_add(1),
+                InlineKind::Audio => {
+                    self.media.audio = self.media.audio.saturating_add(1);
+                    self.media.audio_bytes = self.media.audio_bytes.saturating_add(n);
+                }
+            }
+        }
+    }
+
+    fn note_cache_control(&mut self, value: Option<&Value>) {
+        if let Some(Value::Object(cc)) = value {
+            if cc.get("ttl").and_then(Value::as_str) == Some("1h") {
+                self.cache_write_tier = CacheWriteTier::Long;
+            } else if self.cache_write_tier == CacheWriteTier::None {
+                self.cache_write_tier = CacheWriteTier::Short;
+            }
         }
     }
 }
@@ -354,7 +458,8 @@ fn require_data_url(url: Option<&Value>, where_at: &str, scan: &mut Scan<'_>) ->
     if let Some(Value::String(s)) = url
         && s.starts_with("data:")
     {
-        scan.inline(url);
+        let kind = classify_data_url(s);
+        scan.inline_typed(url, kind);
         return Ok(());
     }
     if !scan.allowed.contains(WEB_FETCH) {
@@ -421,6 +526,7 @@ fn anthropic_blocks(blocks: Option<&Value>, where_at: &str, scan: &mut Scan<'_>)
         let Some(block) = item.as_object() else {
             continue;
         };
+        scan.note_cache_control(block.get("cache_control"));
         let kind = block.get("type").and_then(Value::as_str).unwrap_or("");
         let here = format!("{where_at}[{index}]");
         if let Some(source) = block.get("source").and_then(Value::as_object) {
@@ -433,7 +539,8 @@ fn anthropic_blocks(blocks: Option<&Value>, where_at: &str, scan: &mut Scan<'_>)
             } else if source_type == "content" {
                 anthropic_blocks(source.get("content"), &format!("{here}.source.content"), scan)?;
             } else if source_type == "base64" {
-                scan.inline(source.get("data"));
+                let media_kind = classify_media_type(kind, source.get("media_type").and_then(Value::as_str));
+                scan.inline_typed(source.get("data"), media_kind);
             }
         }
         if kind == "tool_result" {
@@ -445,11 +552,16 @@ fn anthropic_blocks(blocks: Option<&Value>, where_at: &str, scan: &mut Scan<'_>)
     Ok(())
 }
 
-fn anthropic_tools(tools: &Value, allowed: &BTreeSet<String>) -> Result<(), Refusal> {
+fn tool_reserved_uses(obj: &Map<String, Value>, fallback: u64) -> u64 {
+    obj.get("max_uses").and_then(Value::as_u64).filter(|&n| n > 0).unwrap_or(fallback)
+}
+
+fn anthropic_tools(tools: &Value, allowed: &BTreeSet<String>, scan: &mut Scan<'_>) -> Result<(), Refusal> {
     for (index, tool) in as_list(Some(tools), "tools")?.iter().enumerate() {
         let Some(obj) = tool.as_object() else {
             return Err(Refusal::invalid("param.invalid", format!("tools[{index}]: expected an object")));
         };
+        scan.note_cache_control(obj.get("cache_control"));
         let Some(kind_val) = obj.get("type") else {
             continue;
         };
@@ -464,6 +576,7 @@ fn anthropic_tools(tools: &Value, allowed: &BTreeSet<String>) -> Result<(), Refu
         }
         let family = if kind.starts_with("mcp_toolset") { REMOTE_MCP } else { tool_family(kind) };
         provider_tool(family, allowed, &format!("tools[{index}]"))?;
+        scan.note_provider_tool_uses(tool_reserved_uses(obj, DEFAULT_PROVIDER_TOOL_RESERVE_USES));
     }
     Ok(())
 }
@@ -516,8 +629,8 @@ fn anthropic_headers(
                 if !kept.iter().any(|k| k == beta) {
                     kept.push(beta.to_owned());
                 }
-            } else {
-                let short: String = beta.chars().take(64).collect();
+            } else if dropped.len() < MAX_DROPPED_KEYS {
+                let short: String = beta.chars().take(MAX_DROPPED_KEY_CHARS).collect();
                 dropped.push(format!("anthropic-beta:{short}"));
             }
         }
@@ -528,8 +641,9 @@ fn anthropic_headers(
     out
 }
 
+#[allow(clippy::too_many_lines)]
 fn eval_anthropic(
-    body: &Map<String, Value>,
+    body: Map<String, Value>,
     entry: &Map<String, Value>,
     allowed: &BTreeSet<String>,
     headers: &BTreeMap<String, String>,
@@ -539,18 +653,20 @@ fn eval_anthropic(
     let mut out = Map::new();
     let mut dropped = Vec::new();
 
-    if is_truthy(body.get("mcp_servers")) {
+    let allow_mcp = if is_truthy(body.get("mcp_servers")) {
         provider_tool(REMOTE_MCP, allowed, "mcp_servers")?;
-        if let Some(v) = body.get("mcp_servers") {
-            out.insert("mcp_servers".to_owned(), v.clone());
-        }
-    }
-    if let Some(container) = body.get("container")
+        true
+    } else {
+        false
+    };
+    let allow_container = if let Some(container) = body.get("container")
         && !container.is_null()
     {
         provider_tool(CODE_EXECUTION, allowed, "container")?;
-        out.insert("container".to_owned(), container.clone());
-    }
+        true
+    } else {
+        false
+    };
     if body.get("fallbacks").is_some_and(|v| !v.is_null()) {
         return Err(Refusal::invalid(
             "param.fallbacks",
@@ -568,8 +684,23 @@ fn eval_anthropic(
         ));
     }
 
+    let stream = if count_only { false } else { flag(body.get("stream"), "stream")? };
+    let requested = if count_only { None } else { Some(positive_int(body.get("max_tokens"), "max_tokens")?) };
+
     for (key, value) in body {
-        if matches!(key.as_str(), "model" | "mcp_servers" | "container" | "fallbacks" | "speed") {
+        if matches!(key.as_str(), "model" | "fallbacks" | "speed") {
+            continue;
+        }
+        if key == "mcp_servers" {
+            if allow_mcp {
+                out.insert(key, value);
+            }
+            continue;
+        }
+        if key == "container" {
+            if allow_container {
+                out.insert(key, value);
+            }
             continue;
         }
         let allowed_key = if count_only {
@@ -577,8 +708,8 @@ fn eval_anthropic(
         } else {
             ANTHROPIC_KEYS.contains(&key.as_str())
         };
-        if allowed_key || extra.contains(key) {
-            out.insert(key.clone(), value.clone());
+        if allowed_key || extra.contains(&key) {
+            out.insert(key, value);
         } else if key == "metadata" && !count_only {
             if let Some(user_id) = value.as_object().and_then(|m| m.get("user_id")).and_then(Value::as_str)
                 && !user_id.is_empty()
@@ -587,22 +718,28 @@ fn eval_anthropic(
                 out.insert("metadata".to_owned(), json!({ "user_id": user_id }));
             }
         } else {
-            dropped.push(key.clone());
+            push_dropped(&mut dropped, &key);
         }
     }
 
     let mut scan = Scan::new(allowed);
-    for (index, message) in as_list(body.get("messages"), "messages")?.iter().enumerate() {
+    if allow_mcp {
+        scan.note_provider_tool_uses(DEFAULT_PROVIDER_TOOL_RESERVE_USES);
+    }
+    if allow_container {
+        scan.note_provider_tool_uses(1);
+    }
+    scan.note_cache_control(out.get("cache_control"));
+    anthropic_blocks(out.get("system"), "system", &mut scan)?;
+    for (index, message) in as_list(out.get("messages"), "messages")?.iter().enumerate() {
         if let Some(obj) = message.as_object() {
             anthropic_blocks(obj.get("content"), &format!("messages[{index}].content"), &mut scan)?;
         }
     }
     if let Some(tools) = out.get("tools") {
-        anthropic_tools(tools, allowed)?;
+        anthropic_tools(tools, allowed, &mut scan)?;
     }
 
-    let stream = if count_only { false } else { flag(body.get("stream"), "stream")? };
-    let requested = if count_only { None } else { Some(positive_int(body.get("max_tokens"), "max_tokens")?) };
     let extra_betas = betas(entry);
     let filtered_headers = anthropic_headers(headers, allowed, &extra_betas, &mut dropped);
 
@@ -615,7 +752,10 @@ fn eval_anthropic(
         requested_output: requested,
         dropped,
         headers: filtered_headers,
-        inline_bytes: scan.inline_bytes,
+        inline_bytes: scan.media.bytes,
+        inline_media: scan.media,
+        cache_write_tier: scan.cache_write_tier,
+        reserved_provider_tool_uses: scan.provider_tool_uses,
     })
 }
 
@@ -645,14 +785,18 @@ fn chat_parts(content: Option<&Value>, where_at: &str, scan: &mut Scan<'_>) -> R
                     let fd = attached.get("file_data");
                     if is_remote(fd) {
                         require_data_url(fd, &format!("{here}.file.file_data"), scan)?;
+                    } else if let Some(Value::String(s)) = fd
+                        && s.starts_with("data:")
+                    {
+                        scan.inline_typed(fd, classify_data_url(s));
                     } else {
-                        scan.inline(fd);
+                        scan.inline_typed(fd, InlineKind::Document);
                     }
                 }
             }
             "input_audio" => {
                 if let Some(audio) = part.get("input_audio").and_then(Value::as_object) {
-                    scan.inline(audio.get("data"));
+                    scan.inline_typed(audio.get("data"), InlineKind::Audio);
                 }
             }
             "text" | "refusal" => {}
@@ -664,7 +808,60 @@ fn chat_parts(content: Option<&Value>, where_at: &str, scan: &mut Scan<'_>) -> R
     Ok(())
 }
 
-fn openai_tools(tools: &Value, client_tools: &[&str], allowed: &BTreeSet<String>) -> Result<(), Refusal> {
+fn check_tool_stored_state(obj: &Map<String, Value>, where_at: &str) -> Result<(), Refusal> {
+    if matches!(obj.get("type").and_then(Value::as_str), Some("container_reference" | "skill_reference"))
+        || is_truthy(obj.get("container_id"))
+        || is_truthy(obj.get("file_id"))
+        || is_truthy(obj.get("file_ids"))
+        || is_truthy(obj.get("skill_id"))
+    {
+        return Err(stored_refusal(where_at));
+    }
+    if let Some(Value::Array(skills)) = obj.get("skills") {
+        for (i, skill) in skills.iter().enumerate() {
+            if let Some(skill_obj) = skill.as_object() {
+                check_tool_stored_state(skill_obj, &format!("{where_at}.skills[{i}]"))?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn responses_shell_tool(obj: &Map<String, Value>, allowed: &BTreeSet<String>, where_at: &str) -> Result<bool, Refusal> {
+    check_tool_stored_state(obj, where_at)?;
+    let mut hosted = false;
+    if let Some(container) = obj.get("container")
+        && !container.is_null()
+    {
+        if let Some(c_obj) = container.as_object() {
+            check_tool_stored_state(c_obj, &format!("{where_at}.container"))?;
+        }
+        provider_tool(CODE_EXECUTION, allowed, where_at)?;
+        hosted = true;
+    }
+    match obj.get("environment") {
+        None | Some(Value::Null) => Ok(hosted),
+        Some(Value::Object(env)) => {
+            check_tool_stored_state(env, &format!("{where_at}.environment"))?;
+            if env.get("type").and_then(Value::as_str) == Some("local") {
+                Ok(hosted)
+            } else {
+                provider_tool(CODE_EXECUTION, allowed, where_at)?;
+                Ok(true)
+            }
+        }
+        Some(_) => Err(Refusal::invalid("param.invalid", format!("{where_at}.environment: expected an object"))),
+    }
+}
+
+fn openai_tools(
+    tools: &Value,
+    client_tools: &[&str],
+    allowed: &BTreeSet<String>,
+    allow_responses_shell: bool,
+    fallback_uses: u64,
+    scan: &mut Scan<'_>,
+) -> Result<(), Refusal> {
     for (index, tool) in as_list(Some(tools), "tools")?.iter().enumerate() {
         let Some(obj) = tool.as_object() else {
             return Err(Refusal::invalid("param.invalid", format!("tools[{index}]: expected an object")));
@@ -672,17 +869,25 @@ fn openai_tools(tools: &Value, client_tools: &[&str], allowed: &BTreeSet<String>
         let Some(kind) = obj.get("type").and_then(Value::as_str) else {
             return Err(Refusal::invalid("param.invalid", format!("tools[{index}].type: expected a string")));
         };
+        if allow_responses_shell && kind == "shell" {
+            if responses_shell_tool(obj, allowed, &format!("tools[{index}]"))? {
+                scan.note_provider_tool_uses(tool_reserved_uses(obj, fallback_uses));
+            }
+            continue;
+        }
         if client_tools.contains(&kind) {
             continue;
         }
         let family = if kind == "mcp" { REMOTE_MCP } else { tool_family(kind) };
         provider_tool(family, allowed, &format!("tools[{index}]"))?;
+        scan.note_provider_tool_uses(tool_reserved_uses(obj, fallback_uses));
     }
     Ok(())
 }
 
+#[allow(clippy::too_many_lines)]
 fn eval_chat(
-    body: &Map<String, Value>,
+    body: Map<String, Value>,
     entry: &Map<String, Value>,
     allowed: &BTreeSet<String>,
 ) -> Result<Decision, Refusal> {
@@ -713,68 +918,85 @@ fn eval_chat(
     {
         return Err(Refusal::invalid("param.modalities", "modalities: only text output is metered by this gateway"));
     }
-    if let Some(wso) = body.get("web_search_options")
+    let allow_wso = if let Some(wso) = body.get("web_search_options")
         && !wso.is_null()
     {
         provider_tool("web_search", allowed, "web_search_options")?;
-        out.insert("web_search_options".to_owned(), wso.clone());
-    }
+        true
+    } else {
+        false
+    };
+
+    let stream = flag(body.get("stream"), "stream")?;
+    let output_field = compat
+        .get("max_tokens_field")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("max_completion_tokens")
+        .to_owned();
+    let newer = body.get("max_completion_tokens").filter(|v| !v.is_null());
+    let older = body.get("max_tokens").filter(|v| !v.is_null());
+    let requested = match (newer, older) {
+        (Some(n), Some(o)) => {
+            let n_val = positive_int(Some(n), "max_completion_tokens")?;
+            let o_val = positive_int(Some(o), "max_tokens")?;
+            let dropped_name = if output_field == "max_tokens" { "max_completion_tokens" } else { "max_tokens" };
+            push_dropped(&mut dropped, dropped_name);
+            Some(n_val.min(o_val))
+        }
+        (Some(n), None) => {
+            let req = positive_int(Some(n), "max_completion_tokens")?;
+            if output_field != "max_completion_tokens" {
+                push_dropped(&mut dropped, "max_completion_tokens");
+            }
+            Some(req)
+        }
+        (None, Some(o)) => {
+            let req = positive_int(Some(o), "max_tokens")?;
+            if output_field != "max_tokens" {
+                push_dropped(&mut dropped, "max_tokens");
+            }
+            Some(req)
+        }
+        (None, None) => None,
+    };
 
     for (key, value) in body {
         if matches!(
             key.as_str(),
-            "model"
-                | "store"
-                | "n"
-                | "modalities"
-                | "web_search_options"
-                | "stream_options"
-                | "max_tokens"
-                | "max_completion_tokens"
+            "model" | "store" | "n" | "modalities" | "stream_options" | "max_tokens" | "max_completion_tokens"
         ) {
             continue;
         }
-        if CHAT_KEYS.contains(&key.as_str()) || extra.contains(key) {
-            out.insert(key.clone(), value.clone());
+        if key == "web_search_options" {
+            if allow_wso {
+                out.insert(key, value);
+            }
+            continue;
+        }
+        if CHAT_KEYS.contains(&key.as_str()) || extra.contains(&key) {
+            out.insert(key, value);
         } else {
-            dropped.push(key.clone());
+            push_dropped(&mut dropped, &key);
         }
     }
 
     let mut scan = Scan::new(allowed);
-    for (index, message) in as_list(body.get("messages"), "messages")?.iter().enumerate() {
+    if allow_wso {
+        scan.note_provider_tool_uses(1);
+    }
+    for (index, message) in as_list(out.get("messages"), "messages")?.iter().enumerate() {
         if let Some(obj) = message.as_object() {
             chat_parts(obj.get("content"), &format!("messages[{index}].content"), &mut scan)?;
         }
     }
     if let Some(tools) = out.get("tools") {
-        openai_tools(tools, &CHAT_CLIENT_TOOLS, allowed)?;
+        openai_tools(tools, &CHAT_CLIENT_TOOLS, allowed, false, DEFAULT_PROVIDER_TOOL_RESERVE_USES, &mut scan)?;
     }
 
-    let stream = flag(body.get("stream"), "stream")?;
     if stream && compat.get("usage_in_stream") != Some(&Value::Bool(false)) {
         out.insert("stream_options".to_owned(), json!({ "include_usage": true }));
     }
-
-    let newer = body.get("max_completion_tokens").filter(|v| !v.is_null());
-    let older = body.get("max_tokens").filter(|v| !v.is_null());
-    let (output_field, requested) = if newer.is_some() {
-        let req = positive_int(newer, "max_completion_tokens")?;
-        if older.is_some() {
-            dropped.push("max_tokens".to_owned());
-        }
-        ("max_completion_tokens".to_owned(), Some(req))
-    } else if older.is_some() {
-        let req = positive_int(older, "max_tokens")?;
-        ("max_tokens".to_owned(), Some(req))
-    } else {
-        let field = compat
-            .get("max_tokens_field")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .unwrap_or("max_completion_tokens");
-        (field.to_owned(), None)
-    };
     if let Some(req) = requested {
         out.insert(output_field.clone(), json!(req));
     }
@@ -788,7 +1010,10 @@ fn eval_chat(
         requested_output: requested,
         dropped,
         headers: BTreeMap::new(),
-        inline_bytes: scan.inline_bytes,
+        inline_bytes: scan.media.bytes,
+        inline_media: scan.media,
+        cache_write_tier: CacheWriteTier::None,
+        reserved_provider_tool_uses: scan.provider_tool_uses,
     })
 }
 
@@ -820,8 +1045,12 @@ fn responses_parts(content: Option<&Value>, where_at: &str, scan: &mut Scan<'_>)
             let fd = part.get("file_data");
             if is_remote(fd) {
                 require_data_url(fd, &format!("{here}.file_data"), scan)?;
+            } else if let Some(Value::String(s)) = fd
+                && s.starts_with("data:")
+            {
+                scan.inline_typed(fd, classify_data_url(s));
             } else {
-                scan.inline(fd);
+                scan.inline_typed(fd, InlineKind::Document);
             }
         } else if !matches!(
             kind,
@@ -833,8 +1062,55 @@ fn responses_parts(content: Option<&Value>, where_at: &str, scan: &mut Scan<'_>)
     Ok(())
 }
 
+fn validate_responses_input_item(obj: &Map<String, Value>, where_at: &str) -> Result<(), Refusal> {
+    match obj.get("type") {
+        None | Some(Value::Null) => {
+            if is_truthy(obj.get("id")) {
+                return Err(stored_refusal(where_at));
+            }
+            let has_role = obj.get("role").and_then(Value::as_str).is_some_and(|s| !s.is_empty());
+            let has_content = obj.get("content").is_some_and(|v| !v.is_null());
+            if !has_role || !has_content {
+                return Err(Refusal::invalid(
+                    "param.invalid",
+                    format!("{where_at}: expected an inline message with 'role' and 'content' or a typed input item"),
+                ));
+            }
+            Ok(())
+        }
+        Some(Value::String(kind)) => {
+            if kind == "item_reference" {
+                return Err(stored_refusal(where_at));
+            }
+            if !RESPONSES_INPUT_ITEM_TYPES.contains(&kind.as_str()) {
+                if is_truthy(obj.get("id")) {
+                    return Err(stored_refusal(where_at));
+                }
+                return Err(Refusal::invalid(
+                    "param.invalid",
+                    format!("{where_at}.type: unsupported input item type '{kind}'"),
+                ));
+            }
+            if kind == "message" && obj.get("content").is_none_or(Value::is_null) {
+                if is_truthy(obj.get("id")) {
+                    return Err(stored_refusal(where_at));
+                }
+                return Err(Refusal::invalid("param.invalid", format!("{where_at}: message item requires 'content'")));
+            }
+            if kind == "reasoning"
+                && is_truthy(obj.get("id"))
+                && obj.get("encrypted_content").and_then(Value::as_str).is_none_or(str::is_empty)
+            {
+                return Err(stored_refusal(where_at));
+            }
+            Ok(())
+        }
+        Some(_) => Err(Refusal::invalid("param.invalid", format!("{where_at}.type: expected a string"))),
+    }
+}
+
 fn eval_responses(
-    body: &Map<String, Value>,
+    body: Map<String, Value>,
     entry: &Map<String, Value>,
     allowed: &BTreeSet<String>,
 ) -> Result<Decision, Refusal> {
@@ -860,6 +1136,16 @@ fn eval_responses(
         }
     }
 
+    let stream = flag(body.get("stream"), "stream")?;
+    let requested = match body.get("max_output_tokens") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(positive_int(Some(v), "max_output_tokens")?),
+    };
+    let max_tool_calls = match body.get("max_tool_calls") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(positive_int(Some(v), "max_tool_calls")?),
+    };
+
     for (key, value) in body {
         if matches!(
             key.as_str(),
@@ -867,8 +1153,8 @@ fn eval_responses(
         ) {
             continue;
         }
-        if RESPONSES_KEYS.contains(&key.as_str()) || extra.contains(key) {
-            out.insert(key.clone(), value.clone());
+        if RESPONSES_KEYS.contains(&key.as_str()) || extra.contains(&key) {
+            out.insert(key, value);
         } else if key == "stream_options"
             && let Some(opts) = value.as_object()
         {
@@ -876,22 +1162,23 @@ fn eval_responses(
                 out.insert("stream_options".to_owned(), json!({ "include_obfuscation": obf }));
             }
         } else {
-            dropped.push(key.clone());
+            push_dropped(&mut dropped, &key);
         }
     }
     out.insert("store".to_owned(), Value::Bool(false));
+    if let Some(n) = requested {
+        out.insert("max_output_tokens".to_owned(), json!(n));
+    }
 
     let mut scan = Scan::new(allowed);
-    match body.get("input") {
+    match out.get("input") {
         Some(Value::Array(items)) => {
             for (index, item) in items.iter().enumerate() {
-                let Some(obj) = item.as_object() else {
-                    continue;
-                };
                 let here = format!("input[{index}]");
-                if obj.get("type").and_then(Value::as_str) == Some("item_reference") {
-                    return Err(stored_refusal(&here));
-                }
+                let Some(obj) = item.as_object() else {
+                    return Err(Refusal::invalid("param.invalid", format!("{here}: expected an object")));
+                };
+                validate_responses_input_item(obj, &here)?;
                 responses_parts(obj.get("content"), &format!("{here}.content"), &mut scan)?;
                 responses_parts(obj.get("output"), &format!("{here}.output"), &mut scan)?;
             }
@@ -902,28 +1189,23 @@ fn eval_responses(
         }
     }
     if let Some(tools) = out.get("tools") {
-        openai_tools(tools, &RESPONSES_CLIENT_TOOLS, allowed)?;
+        let fallback_uses = max_tool_calls.unwrap_or(DEFAULT_PROVIDER_TOOL_RESERVE_USES);
+        openai_tools(tools, &RESPONSES_CLIENT_TOOLS, allowed, true, fallback_uses, &mut scan)?;
     }
-
-    let requested = match body.get("max_output_tokens") {
-        None | Some(Value::Null) => None,
-        Some(v) => {
-            let n = positive_int(Some(v), "max_output_tokens")?;
-            out.insert("max_output_tokens".to_owned(), json!(n));
-            Some(n)
-        }
-    };
 
     Ok(Decision {
         body: out,
         model: String::new(),
         upstream_model: String::new(),
-        stream: flag(body.get("stream"), "stream")?,
+        stream,
         output_field: Some("max_output_tokens".to_owned()),
         requested_output: requested,
         dropped,
         headers: BTreeMap::new(),
-        inline_bytes: scan.inline_bytes,
+        inline_bytes: scan.media.bytes,
+        inline_media: scan.media,
+        cache_write_tier: CacheWriteTier::None,
+        reserved_provider_tool_uses: scan.provider_tool_uses,
     })
 }
 
@@ -967,17 +1249,28 @@ pub fn evaluate(
     headers: &BTreeMap<String, String>,
     count_only: bool,
 ) -> Result<Decision, Refusal> {
-    let Some(obj) = body.as_object() else {
+    evaluate_owned(dialect, body.clone(), models, provider_tools, headers, count_only)
+}
+
+pub fn evaluate_owned(
+    dialect: Dialect,
+    body: Value,
+    models: &Map<String, Value>,
+    provider_tools: &[String],
+    headers: &BTreeMap<String, String>,
+    count_only: bool,
+) -> Result<Decision, Refusal> {
+    let Value::Object(obj) = body else {
         return Err(Refusal::invalid("body.invalid", "the request body must be a JSON object"));
     };
-    let Some(name) = obj.get("model").and_then(Value::as_str) else {
+    let Some(name) = obj.get("model").and_then(Value::as_str).map(ToOwned::to_owned) else {
         return Err(Refusal::invalid("model.missing", "model: field required"));
     };
     if name.is_empty() {
         return Err(Refusal::invalid("model.missing", "model: field required"));
     }
     let short_name: String = name.chars().take(200).collect();
-    let Some(entry) = models.get(name).and_then(Value::as_object) else {
+    let Some(entry) = models.get(&name).and_then(Value::as_object) else {
         return Err(Refusal::with_kind(
             "model.not_granted",
             format!("model: '{short_name}' is not available to this run"),
@@ -998,8 +1291,8 @@ pub fn evaluate(
         Dialect::OpenAiResponses => eval_responses(obj, entry, &allowed)?,
     };
     let upstream_model =
-        entry.get("upstream_id").and_then(Value::as_str).filter(|s| !s.is_empty()).unwrap_or(name).to_owned();
-    name.clone_into(&mut decision.model);
+        entry.get("upstream_id").and_then(Value::as_str).filter(|s| !s.is_empty()).unwrap_or(&name).to_owned();
+    decision.model = name;
     decision.body.insert("model".to_owned(), Value::String(upstream_model.clone()));
     decision.upstream_model = upstream_model;
     Ok(decision)

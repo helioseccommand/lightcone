@@ -79,7 +79,7 @@ if usd_cap >= 0 then
   end
 end
 if token_cap >= 0 then
-  local free = token_cap - num('input') - num('output') - held_tokens - in_tokens
+  local free = token_cap - num('input') - num('output') - num('cache_read') - num('cache_write') - held_tokens - in_tokens
   if free < want then want = free end
 end
 if want < floor then
@@ -125,7 +125,10 @@ held(h, tonumber(ARGV[7]))
 if ARGV[8] == '1' then redis.call('HINCRBY', h, 'estimated', 1) end
 redis.call('HINCRBY', h, 'settled', 1)
 redis.call('EXPIRE', h, tonumber(ARGV[9]))
-local tokens = tonumber(redis.call('HGET', h, 'input') or '0') + tonumber(redis.call('HGET', h, 'output') or '0')
+local tokens = tonumber(redis.call('HGET', h, 'input') or '0')
+  + tonumber(redis.call('HGET', h, 'output') or '0')
+  + tonumber(redis.call('HGET', h, 'cache_read') or '0')
+  + tonumber(redis.call('HGET', h, 'cache_write') or '0')
 return {cost, tokens}
 ";
 

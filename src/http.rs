@@ -5,6 +5,8 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::io::{self, BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::TcpStream;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::dial::DialStream;
@@ -351,8 +353,60 @@ pub fn read_http_head<R: BufRead>(reader: &mut R) -> Result<Option<HttpHead>, Ht
     Ok(Some(HttpHead { method: method.to_owned(), path, headers, content_length, chunked }))
 }
 
+/// Tracks bytes leased from a process-wide in-flight request body memory budget.
+#[derive(Debug)]
+pub struct BodyBudgetLease {
+    used: Arc<AtomicUsize>,
+    max: usize,
+    held: usize,
+}
+
+impl BodyBudgetLease {
+    #[must_use]
+    pub const fn new(used: Arc<AtomicUsize>, max: usize) -> Self {
+        Self { used, max, held: 0 }
+    }
+
+    pub fn try_reserve(&mut self, additional: usize) -> bool {
+        if additional == 0 {
+            return true;
+        }
+        loop {
+            let cur = self.used.load(Ordering::Relaxed);
+            let Some(next) = cur.checked_add(additional) else {
+                return false;
+            };
+            if next > self.max {
+                return false;
+            }
+            if self.used.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Relaxed).is_ok() {
+                self.held = self.held.saturating_add(additional);
+                return true;
+            }
+        }
+    }
+}
+
+impl Drop for BodyBudgetLease {
+    fn drop(&mut self) {
+        if self.held > 0 {
+            self.used.fetch_sub(self.held, Ordering::AcqRel);
+        }
+    }
+}
+
 /// Reads the HTTP/1.1 request body incrementally bounded by `limit`, rejecting non-`identity` `Content-Encoding`.
 pub fn read_http_body<R: BufRead>(reader: &mut R, head: &HttpHead, limit: usize) -> Result<Vec<u8>, HttpBodyError> {
+    read_http_body_budgeted(reader, head, limit, None)
+}
+
+/// Reads the HTTP/1.1 request body incrementally bounded by `limit` and an optional global byte budget lease.
+pub fn read_http_body_budgeted<R: BufRead>(
+    reader: &mut R,
+    head: &HttpHead,
+    limit: usize,
+    mut lease: Option<&mut BodyBudgetLease>,
+) -> Result<Vec<u8>, HttpBodyError> {
     if let Some(enc) = head.header("content-encoding") {
         let trimmed = enc.trim().to_ascii_lowercase();
         if !trimmed.is_empty() && trimmed != "identity" {
@@ -375,6 +429,11 @@ pub fn read_http_body<R: BufRead>(reader: &mut R, head: &HttpHead, limit: usize)
             match reader.read(dst) {
                 Ok(0) => return Err(HttpBodyError::Io("unexpected EOF reading request body".to_owned())),
                 Ok(n) => {
+                    if let Some(ref mut l) = lease
+                        && !l.try_reserve(n)
+                    {
+                        return Err(HttpBodyError::BudgetExceeded);
+                    }
                     if let Some(slice) = dst.get(..n) {
                         out.extend_from_slice(slice);
                     }
@@ -387,7 +446,7 @@ pub fn read_http_body<R: BufRead>(reader: &mut R, head: &HttpHead, limit: usize)
         return Ok(out);
     }
     if head.chunked {
-        return read_chunked_body(reader, limit);
+        return read_chunked_body(reader, limit, lease);
     }
     Ok(Vec::new())
 }
@@ -395,12 +454,17 @@ pub fn read_http_body<R: BufRead>(reader: &mut R, head: &HttpHead, limit: usize)
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HttpBodyError {
     TooLarge(usize),
+    BudgetExceeded,
     UnsupportedEncoding,
     BadFraming(String),
     Io(String),
 }
 
-fn read_chunked_body<R: BufRead>(reader: &mut R, limit: usize) -> Result<Vec<u8>, HttpBodyError> {
+fn read_chunked_body<R: BufRead>(
+    reader: &mut R,
+    limit: usize,
+    mut lease: Option<&mut BodyBudgetLease>,
+) -> Result<Vec<u8>, HttpBodyError> {
     let mut out = Vec::new();
     let mut scratch = [0u8; 16 * 1024];
     loop {
@@ -436,6 +500,11 @@ fn read_chunked_body<R: BufRead>(reader: &mut R, limit: usize) -> Result<Vec<u8>
             match reader.read(dst) {
                 Ok(0) => return Err(HttpBodyError::Io("unexpected EOF in chunk".to_owned())),
                 Ok(n) => {
+                    if let Some(ref mut l) = lease
+                        && !l.try_reserve(n)
+                    {
+                        return Err(HttpBodyError::BudgetExceeded);
+                    }
                     if let Some(slice) = dst.get(..n) {
                         out.extend_from_slice(slice);
                     }

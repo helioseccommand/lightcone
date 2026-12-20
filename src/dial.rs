@@ -278,38 +278,100 @@ pub fn dial_pinned(
     proxy_url: Option<&str>,
     tls_config: &Arc<ClientConfig>,
 ) -> Result<(DialStream, bool), DialError> {
+    dial_pinned_with_resolver(policy, url, connect_timeout, proxy_url, tls_config, |host, port| {
+        (host, port).to_socket_addrs().map(|it| it.map(|sa| sa.ip().to_string()).collect()).unwrap_or_default()
+    })
+}
+
+/// Policy-enforcing DNS-pinned dialer with an injectable resolver (used for deterministic proxy/DNS-pinning tests).
+#[allow(clippy::too_many_lines)]
+pub fn dial_pinned_with_resolver<F>(
+    policy: &EgressPolicy,
+    url: &str,
+    connect_timeout: Duration,
+    proxy_url: Option<&str>,
+    tls_config: &Arc<ClientConfig>,
+    resolver: F,
+) -> Result<(DialStream, bool), DialError>
+where
+    F: Fn(&str, u16) -> Vec<String>,
+{
     let target = check_url(policy, url).map_err(DialError::EgressDenied)?;
     let is_https = target.scheme == "https";
 
-    if let Some(proxy_raw) = proxy_url {
-        let proxy = ParsedUrl::parse(proxy_raw).map_err(DialError::Proxy)?;
-        let deadline = Instant::now().checked_add(connect_timeout).unwrap_or_else(Instant::now);
-        let tcp = connect_host(&proxy.host, proxy.port, deadline).map_err(DialError::Proxy)?;
-        if is_https {
-            let tunneled = http_connect_tunnel(tcp, &target.host, target.port, proxy.userinfo.as_deref(), deadline)?;
-            let tls = wrap_tls(tunneled, &target.host, tls_config)?;
-            return Ok((tls, false));
-        }
-        return Ok((DialStream::Plain(tcp), true));
-    }
-
-    if target.is_ip_literal {
-        let ip: IpAddr =
-            target.host.parse().map_err(|_| DialError::InvalidUrl(format!("invalid IP literal '{}'", target.host)))?;
-        let tcp = connect_ip(ip, target.port, connect_timeout).map_err(DialError::Connect)?;
-        if is_https {
-            return Ok((wrap_tls(tcp, &target.host, tls_config)?, false));
-        }
-        return Ok((DialStream::Plain(tcp), false));
+    if proxy_url.is_some() && !policy.block_private_ips {
+        return Err(DialError::Proxy("internal routes may not use an upstream proxy".to_owned()));
     }
 
     let port = target.port;
-    let raw_ips = resolve_and_check(policy, &target.host, port, |host| {
-        (host, port).to_socket_addrs().map(|it| it.map(|sa| sa.ip().to_string()).collect()).unwrap_or_default()
-    })
-    .map_err(DialError::EgressDenied)?;
-    let ips: Vec<IpAddr> = raw_ips.iter().filter_map(|s| s.parse::<IpAddr>().ok()).collect();
-    let ordered = connect_order(ips);
+    let ordered: Vec<IpAddr> = if target.is_ip_literal {
+        let ip: IpAddr =
+            target.host.parse().map_err(|_| DialError::InvalidUrl(format!("invalid IP literal '{}'", target.host)))?;
+        vec![ip]
+    } else {
+        let raw_ips = resolve_and_check(policy, &target.host, port, |host| resolver(host, port))
+            .map_err(DialError::EgressDenied)?;
+        let ips: Vec<IpAddr> = raw_ips.iter().filter_map(|s| s.parse::<IpAddr>().ok()).collect();
+        connect_order(ips)
+    };
+    if ordered.is_empty() {
+        return Err(DialError::Connect("no vetted addresses reachable".to_owned()));
+    }
+
+    if let Some(proxy_raw) = proxy_url {
+        let proxy = ParsedUrl::parse(proxy_raw).map_err(DialError::Proxy)?;
+        if proxy.scheme != "http" {
+            return Err(DialError::Proxy("only http:// upstream proxies are supported".to_owned()));
+        }
+        let deadline = Instant::now().checked_add(connect_timeout).unwrap_or_else(Instant::now);
+        let mut first_proxy_err: Option<String> = None;
+        let mut tls_err: Option<String> = None;
+
+        for ip in ordered {
+            let tcp = match connect_host(&proxy.host, proxy.port, deadline) {
+                Ok(s) => s,
+                Err(msg) => return Err(DialError::Proxy(msg)),
+            };
+            let ip_str = ip.to_string();
+            match http_connect_tunnel(tcp, &ip_str, target.port, proxy.userinfo.as_deref(), deadline) {
+                Ok(tunneled) => {
+                    if !is_https {
+                        return Ok((DialStream::Plain(tunneled), false));
+                    }
+                    match wrap_tls(tunneled, &target.host, tls_config) {
+                        Ok(stream) => return Ok((stream, false)),
+                        Err(DialError::Tls(msg)) => {
+                            if tls_err.is_none() {
+                                tls_err = Some(msg);
+                            }
+                            log_line(
+                                LogLevel::Info,
+                                &format!("TLS via proxy to {} ({ip}) failed; trying next address", target.host),
+                            );
+                        }
+                        Err(other) => return Err(other),
+                    }
+                }
+                Err(DialError::Proxy(msg)) => {
+                    if first_proxy_err.is_none() {
+                        first_proxy_err = Some(msg);
+                    }
+                    log_line(
+                        LogLevel::Info,
+                        &format!("proxy CONNECT to {} ({ip}) failed; trying next address", target.host),
+                    );
+                }
+                Err(other) => return Err(other),
+            }
+        }
+        if let Some(msg) = tls_err {
+            return Err(DialError::Tls(msg));
+        }
+        return Err(DialError::Proxy(
+            first_proxy_err.unwrap_or_else(|| "no vetted addresses reachable via proxy".to_owned()),
+        ));
+    }
+
     let mut first_connect_err: Option<String> = None;
     let mut tls_err: Option<String> = None;
 
